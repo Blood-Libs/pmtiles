@@ -1,0 +1,77 @@
+/// Pure Blood internal & tile compression codecs for PMTiles v3:
+/// - `Compression.None` (pass-through / zero-copy via `PmtilesZeroAllocView`)
+/// - `Compression.Gzip` (RFC 1952 GZIP + RFC 1951 DEFLATE inflate/deflate + IEEE CRC-32
+///   via pure Blood `std.compress.gzip` & `std.hash.crc32`)
+/// - `Compression.Zstd` (RFC 8878 Zstandard via pure Blood `std.compress.zstd`)
+///
+/// Every decompression call enforces an explicit `max_decompressed_bytes` anti-zip-bomb
+/// ceiling before allocating output proportional to attacker-controlled stream sizes.
+namespace pmtiles
+
+/// Pure Blood IEEE 802.3 CRC-32 checksum (polynomial `0xEDB88320`, used by RFC 1952 GZIP).
+@inline(always)
+pub fn crc32_ieee(data: [u8]) -> u32 {
+    std.hash.crc32(data)
+}
+
+/// Pure Blood RFC 1952 GZIP decompression (RFC 1951 DEFLATE inflate + CRC-32 & ISIZE checks)
+/// bounded by `max_decompressed_bytes` to prevent zip-bomb memory exhaustion.
+pub fn gzip_decompress(input: [u8], max_decompressed_bytes: u64) -> Vec<u8> fails { PmtilesError } {
+    std.compress.gzip.decompress(input, max_decompressed_bytes) catch {
+        std.compress.gzip.Error.OutputTooLarge => fail .DecompressionLimitExceeded { limit: max_decompressed_bytes },
+        std.compress.gzip.Error.BadMagic
+        | std.compress.gzip.Error.Corrupt
+        | std.compress.gzip.Error.Truncated
+        | std.compress.gzip.Error.ChecksumMismatch => fail .InvalidCompressedData,
+    }
+}
+
+/// Pure Blood RFC 1952 GZIP compression (RFC 1951 DEFLATE + canonical 10B header + CRC-32/ISIZE).
+pub fn gzip_compress(input: [u8]) -> Vec<u8> {
+    std.compress.gzip.compress(input)
+}
+
+/// Pure Blood Zstandard decompression bounded by `max_decompressed_bytes`.
+pub fn zstd_decompress(input: [u8], max_decompressed_bytes: u64) -> Vec<u8> fails { PmtilesError } {
+    std.compress.zstd.decompress(input, max_decompressed_bytes) catch {
+        std.compress.zstd.Error.OutputTooLarge => fail .DecompressionLimitExceeded { limit: max_decompressed_bytes },
+        _ => fail .InvalidCompressedData,
+    }
+}
+
+/// Pure Blood Zstandard compression.
+pub fn zstd_compress(input: [u8]) -> Vec<u8> {
+    std.compress.zstd.compress(input)
+}
+
+/// Decompress a PMTiles v3 section or tile payload according to `compression`,
+/// enforcing `max_decompressed_bytes` on all algorithms (including `Compression.None`).
+pub fn decompress_payload(
+    compression: Compression,
+    input: [u8],
+    max_decompressed_bytes: u64,
+) -> Vec<u8> fails { PmtilesError } {
+    match compression {
+        .None => {
+            if input.len() > max_decompressed_bytes {
+                fail .DecompressionLimitExceeded { limit: max_decompressed_bytes }
+            }
+            slice_to_vec(input)
+        },
+        .Gzip => gzip_decompress(input, max_decompressed_bytes)?,
+        .Zstd => zstd_decompress(input, max_decompressed_bytes)?,
+        .Brotli => fail .UnsupportedCompression { compression: .Brotli },
+        .Unknown => fail .UnsupportedCompression { compression: .Unknown },
+    }
+}
+
+/// Compress a PMTiles v3 section or tile payload according to `compression`.
+pub fn compress_payload(compression: Compression, input: [u8]) -> Vec<u8> fails { PmtilesError } {
+    match compression {
+        .None => slice_to_vec(input),
+        .Gzip => gzip_compress(input),
+        .Zstd => zstd_compress(input),
+        .Brotli => fail .UnsupportedCompression { compression: .Brotli },
+        .Unknown => fail .UnsupportedCompression { compression: .Unknown },
+    }
+}

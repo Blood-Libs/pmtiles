@@ -1,0 +1,515 @@
+/// In-memory PMTiles v3 archive readers:
+/// - `PmtilesArchive`: supports `None`, `Gzip`, and `Zstd` internal/tile compression,
+///   multi-level root -> leaf lookup (up to `MAX_LEAF_DEPTH = 3` with cycle protection),
+///   metadata JSON extraction, and depth-first `iter_all_tiles()` / `collect_all_tiles()`.
+/// - `PmtilesZeroAllocView`: `@derive(Copy)` zero-allocation reader for archives with
+///   `internal_compression == Compression.None` — proven `@budget(max_heap_allocs: 0)`
+///   across `Header.parse`, root -> leaf lookup, and zero-copy tile slicing.
+namespace pmtiles
+
+// ---------------------------------------------------------------------------
+// Internal Section Range Helper
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn resolve_section_entry_range(
+    section_offset: u64,
+    section_bytes: u64,
+    entry_offset: u64,
+    entry_length: u32,
+    archive_len: u64,
+) -> (u64, u64) fails { PmtilesError } {
+    let len64: u64 = entry_length.to_u64()
+    let rel_end: u64 = checked_add_u64(entry_offset, len64)?
+    if rel_end > section_bytes {
+        fail .OutOfBounds {
+            offset: entry_offset,
+            length: len64,
+            archive_len: section_bytes,
+        }
+    }
+    let abs_start: u64 = checked_add_u64(section_offset, entry_offset)?
+    let abs_end: u64 = checked_add_u64(abs_start, len64)?
+    if abs_end > archive_len {
+        fail .OutOfBounds {
+            offset: abs_start,
+            length: len64,
+            archive_len: archive_len,
+        }
+    }
+    (abs_start, abs_end)
+}
+
+priv fn decode_directory_compressed(
+    compression: Compression,
+    raw_slice: [u8],
+    max_decompressed_bytes: u64,
+) -> Directory fails { PmtilesError } {
+    match compression {
+        .None => {
+            if raw_slice.len() > max_decompressed_bytes {
+                fail .DecompressionLimitExceeded { limit: max_decompressed_bytes }
+            }
+            Directory.decode(raw_slice)?
+        },
+        .Gzip | .Zstd => {
+            let decompressed: Vec<u8> = decompress_payload(compression, raw_slice, max_decompressed_bytes)?
+            Directory.decode(decompressed.view_of())?
+        },
+        .Brotli => fail .UnsupportedCompression { compression: .Brotli },
+        .Unknown => fail .UnsupportedCompression { compression: .Unknown },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. PmtilesArchive (None / Gzip / Zstd, Root + Multi-Level Leaf Reader)
+// ---------------------------------------------------------------------------
+
+/// In-memory PMTiles v3 archive reader supporting `None`, `Gzip`, and `Zstd`
+/// internal and tile compression, multi-level root -> leaf lookup (up to
+/// `MAX_LEAF_DEPTH = 3`), JSON metadata decoding, and full tile iteration.
+pub struct PmtilesArchive {
+    priv data: [u8]
+    pub header: Header
+    pub root_dir: Directory
+    pub max_decompressed_bytes: u64
+}
+
+/// Open a PMTiles v3 archive from an in-memory byte slice using `DEFAULT_MAX_DECOMPRESSED_BYTES`.
+pub fn PmtilesArchive.open(data: [u8]) -> PmtilesArchive fails { PmtilesError } {
+    PmtilesArchive.open_with_limit(data, DEFAULT_MAX_DECOMPRESSED_BYTES)?
+}
+
+/// Open a PMTiles v3 archive with an explicit anti-zip-bomb decompression ceiling.
+pub fn PmtilesArchive.open_with_limit(
+    data: [u8],
+    max_decompressed_bytes: u64,
+) -> PmtilesArchive fails { PmtilesError } {
+    let header: Header = Header.parse(data)?
+    header.validate_bounds(data.len())?
+
+    let root_start: u64 = header.root_dir_offset
+    let root_end: u64 = root_start + header.root_dir_bytes
+    let root_dir: Directory = if header.root_dir_bytes == 0u64 {
+        Directory.empty()
+    } else {
+        decode_directory_compressed(
+            header.internal_compression,
+            data[root_start..root_end],
+            max_decompressed_bytes,
+        )?
+    }
+
+    PmtilesArchive {
+        data: data,
+        header: header,
+        root_dir: move root_dir,
+        max_decompressed_bytes: max_decompressed_bytes,
+    }
+}
+
+/// Locate the leaf-resolved tile `DirEntry` for `tile_id` across root and up to
+/// `MAX_LEAF_DEPTH` (`3`) leaf directory levels, with cycle and bounds protection.
+pub fn PmtilesArchive.find_entry(a: PmtilesArchive, tile_id: u64) -> Option<DirEntry> fails { PmtilesError } {
+    let .Some(cur) = a.root_dir.find_tile(tile_id) else {
+        return .None
+    }
+    if !cur.is_leaf() {
+        return .Some(cur)
+    }
+
+    // Track visited leaf offsets on stack (at most MAX_LEAF_DEPTH = 3 hops).
+    let visited: [u64; 4] = [0u64; 4]
+    let visited_count: u64 = 0u64
+    let depth: u8 = 0u8
+    let leaf_ptr: DirEntry = cur
+
+    loop {
+        if depth >= MAX_LEAF_DEPTH {
+            fail .LeafDepthExceeded { depth: depth + 1u8 }
+        }
+        let vi: u64 = 0u64
+        while vi < visited_count {
+            if visited[vi] == leaf_ptr.offset {
+                fail .LeafCycle { offset: leaf_ptr.offset }
+            }
+            vi += 1u64
+        }
+        visited[visited_count] = leaf_ptr.offset
+        visited_count += 1u64
+        depth += 1u8
+
+        let (abs_start, abs_end) = resolve_section_entry_range(
+            a.header.leaf_dirs_offset,
+            a.header.leaf_dirs_bytes,
+            leaf_ptr.offset,
+            leaf_ptr.length,
+            a.data.len(),
+        )?
+        let leaf_dir: Directory = decode_directory_compressed(
+            a.header.internal_compression,
+            a.data[abs_start..abs_end],
+            a.max_decompressed_bytes,
+        )?
+        let .Some(found) = leaf_dir.find_tile(tile_id) else {
+            return .None
+        }
+        if !found.is_leaf() {
+            return .Some(found)
+        }
+        leaf_ptr = found
+    }
+}
+
+/// Resolve a non-leaf tile `DirEntry` to its zero-copy stored byte slice within the archive.
+pub fn PmtilesArchive.tile_slice_for_entry(a: PmtilesArchive, entry: DirEntry) -> [u8] fails { PmtilesError } {
+    if entry.is_leaf() {
+        fail .InvalidEntry
+    }
+    let (abs_start, abs_end) = resolve_section_entry_range(
+        a.header.tile_data_offset,
+        a.header.tile_data_bytes,
+        entry.offset,
+        entry.length,
+        a.data.len(),
+    )?
+    a.data[abs_start..abs_end]
+}
+
+/// Look up raw stored tile bytes (zero-copy slice) by Hilbert `tile_id`.
+pub fn PmtilesArchive.get_tile_slice_by_id(a: PmtilesArchive, tile_id: u64) -> Option<[u8]> fails { PmtilesError } {
+    let .Some(entry) = a.find_entry(tile_id)? else {
+        return .None
+    }
+    let sl: [u8] = a.tile_slice_for_entry(entry)?
+    .Some(sl)
+}
+
+/// Look up raw stored tile bytes (zero-copy slice) by `(z, x, y)` coordinate (`z <= 26`).
+pub fn PmtilesArchive.get_tile_slice(
+    a: PmtilesArchive,
+    z: u8,
+    x: u32,
+    y: u32,
+) -> Option<[u8]> fails { PmtilesError } {
+    let tile_id: u64 = zxy_to_tile_id(z, x, y)?
+    a.get_tile_slice_by_id(tile_id)?
+}
+
+/// Look up raw stored tile bytes as an owned `Vec<u8>` by Hilbert `tile_id`.
+pub fn PmtilesArchive.get_tile_by_id(a: PmtilesArchive, tile_id: u64) -> Option<Vec<u8>> fails { PmtilesError } {
+    let .Some(sl) = a.get_tile_slice_by_id(tile_id)? else {
+        return .None
+    }
+    .Some(slice_to_vec(sl))
+}
+
+/// Look up raw stored tile bytes as an owned `Vec<u8>` by `(z, x, y)` coordinate (`z <= 26`).
+pub fn PmtilesArchive.get_tile(
+    a: PmtilesArchive,
+    z: u8,
+    x: u32,
+    y: u32,
+) -> Option<Vec<u8>> fails { PmtilesError } {
+    let tile_id: u64 = zxy_to_tile_id(z, x, y)?
+    a.get_tile_by_id(tile_id)?
+}
+
+/// Look up and decompress a tile payload (using `header.tile_compression`) by Hilbert `tile_id`.
+pub fn PmtilesArchive.get_tile_decompressed_by_id(
+    a: PmtilesArchive,
+    tile_id: u64,
+) -> Option<Vec<u8>> fails { PmtilesError } {
+    let .Some(sl) = a.get_tile_slice_by_id(tile_id)? else {
+        return .None
+    }
+    let out: Vec<u8> = decompress_payload(a.header.tile_compression, sl, a.max_decompressed_bytes)?
+    .Some(move out)
+}
+
+/// Look up and decompress a tile payload (using `header.tile_compression`) by `(z, x, y)`.
+pub fn PmtilesArchive.get_tile_decompressed(
+    a: PmtilesArchive,
+    z: u8,
+    x: u32,
+    y: u32,
+) -> Option<Vec<u8>> fails { PmtilesError } {
+    let tile_id: u64 = zxy_to_tile_id(z, x, y)?
+    a.get_tile_decompressed_by_id(tile_id)?
+}
+
+/// Decode, decompress (`header.internal_compression`), and UTF-8 validate the archive's JSON metadata.
+pub fn PmtilesArchive.get_metadata_json(a: PmtilesArchive) -> str fails { PmtilesError } {
+    if a.header.json_metadata_bytes == 0u64 {
+        fail .InvalidMetadata
+    }
+    let start: u64 = a.header.json_metadata_offset
+    let end: u64 = start + a.header.json_metadata_bytes
+    let raw: [u8] = a.data[start..end]
+    match a.header.internal_compression {
+        .None => {
+            if raw.len() > a.max_decompressed_bytes {
+                fail .DecompressionLimitExceeded { limit: a.max_decompressed_bytes }
+            }
+            std.text.from_utf8_slice(raw) catch { std.Malformed => fail .InvalidUtf8 }
+        },
+        .Gzip | .Zstd => {
+            let decompressed: Vec<u8> = decompress_payload(
+                a.header.internal_compression,
+                raw,
+                a.max_decompressed_bytes,
+            )?
+            std.text.from_utf8(decompressed) catch { std.Malformed => fail .InvalidUtf8 }
+        },
+        .Brotli => fail .UnsupportedCompression { compression: .Brotli },
+        .Unknown => fail .UnsupportedCompression { compression: .Unknown },
+    }
+}
+
+priv struct DirWalkFrame {
+    priv dir: Directory
+    priv idx: u64
+    priv depth: u8
+}
+
+/// Depth-first iterator over every non-leaf tile `DirEntry` across root and leaf directories,
+/// in Hilbert `tile_id` order, with cycle detection and `MAX_LEAF_DEPTH` protection.
+pub struct TileArchiveIter {
+    priv data: [u8]
+    priv header: Header
+    priv max_decompressed_bytes: u64
+    priv stack: Vec<DirWalkFrame>
+    priv visited_leaves: Set<u64>
+}
+
+/// Create a depth-first iterator over all non-leaf tile entries in the archive.
+pub fn PmtilesArchive.iter_all_tiles(a: PmtilesArchive) -> TileArchiveIter {
+    let root_copy: Vec<DirEntry> = Vec.with_capacity<DirEntry>(a.root_dir.entries.len())
+    let i: u64 = 0u64
+    let n: u64 = a.root_dir.entries.len()
+    while i < n {
+        root_copy.push(a.root_dir.entries[i])
+        i += 1u64
+    }
+    let stack: Vec<DirWalkFrame> = Vec.new<DirWalkFrame>()
+    stack.push(DirWalkFrame {
+        dir: Directory.from_entries(move root_copy),
+        idx: 0u64,
+        depth: 0u8,
+    })
+    TileArchiveIter {
+        data: a.data,
+        header: a.header,
+        max_decompressed_bytes: a.max_decompressed_bytes,
+        stack: move stack,
+        visited_leaves: Set.new<u64>(),
+    }
+}
+
+/// Yield the next non-leaf tile `DirEntry` across root and leaf directories.
+pub fn TileArchiveIter.next(mut it: TileArchiveIter) -> Option<DirEntry> fails { PmtilesError } {
+    loop {
+        if it.stack.is_empty() {
+            return .None
+        }
+        let top_idx: u64 = it.stack.len() - 1u64
+        if it.stack[top_idx].idx >= it.stack[top_idx].dir.entries.len() {
+            let _ = it.stack.pop() catch { NotFound => return .None }
+            continue
+        }
+        let cur_pos: u64 = it.stack[top_idx].idx
+        let entry: DirEntry = it.stack[top_idx].dir.entries[cur_pos]
+        let cur_depth: u8 = it.stack[top_idx].depth
+        it.stack[top_idx].idx = cur_pos + 1u64
+
+        if !entry.is_leaf() {
+            return .Some(entry)
+        }
+        if cur_depth >= MAX_LEAF_DEPTH {
+            fail .LeafDepthExceeded { depth: cur_depth + 1u8 }
+        }
+        if it.visited_leaves.contains(entry.offset) {
+            fail .LeafCycle { offset: entry.offset }
+        }
+        let _ = it.visited_leaves.insert(entry.offset)
+
+        let (abs_start, abs_end) = resolve_section_entry_range(
+            it.header.leaf_dirs_offset,
+            it.header.leaf_dirs_bytes,
+            entry.offset,
+            entry.length,
+            it.data.len(),
+        )?
+        let leaf_dir: Directory = decode_directory_compressed(
+            it.header.internal_compression,
+            it.data[abs_start..abs_end],
+            it.max_decompressed_bytes,
+        )?
+        it.stack.push(DirWalkFrame {
+            dir: move leaf_dir,
+            idx: 0u64,
+            depth: cur_depth + 1u8,
+        })
+    }
+}
+
+/// Collect every non-leaf tile `DirEntry` in the archive into a `Vec<DirEntry>`.
+pub fn PmtilesArchive.collect_all_tiles(a: PmtilesArchive) -> Vec<DirEntry> fails { PmtilesError } {
+    let it: TileArchiveIter = a.iter_all_tiles()
+    let out: Vec<DirEntry> = Vec.new<DirEntry>()
+    loop {
+        let .Some(e) = it.next()? else { break }
+        out.push(e)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 2. PmtilesZeroAllocView (`Compression::None`, @budget(max_heap_allocs: 0))
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` view over an uncompressed-directory PMTiles v3 archive
+/// (`header.internal_compression == Compression.None`).
+///
+/// Supports `Header.parse`, multi-level root -> leaf lookup (`MAX_LEAF_DEPTH = 3`),
+/// and zero-copy tile/metadata slicing with **0 heap allocations**.
+@derive(Copy)
+pub struct PmtilesZeroAllocView {
+    priv data: [u8]
+    pub header: Header
+}
+
+/// Parse and validate an uncompressed-directory PMTiles v3 archive with **0 heap allocations**.
+pub fn PmtilesZeroAllocView.parse(data: [u8]) -> PmtilesZeroAllocView fails { PmtilesError } {
+    let header: Header = Header.parse(data)?
+    header.validate_bounds(data.len())?
+    if header.internal_compression != .None {
+        fail .UnsupportedCompression { compression: header.internal_compression }
+    }
+    PmtilesZeroAllocView {
+        data: data,
+        header: header,
+    }
+}
+
+/// Zero-copy slice of the raw root directory bytes.
+@inline(always)
+pub fn PmtilesZeroAllocView.root_dir_slice(v: PmtilesZeroAllocView) -> [u8] {
+    let s: u64 = v.header.root_dir_offset
+    v.data[s..s + v.header.root_dir_bytes]
+}
+
+/// Zero-copy slice of the raw JSON metadata bytes.
+@inline(always)
+pub fn PmtilesZeroAllocView.metadata_slice(v: PmtilesZeroAllocView) -> [u8] {
+    let s: u64 = v.header.json_metadata_offset
+    v.data[s..s + v.header.json_metadata_bytes]
+}
+
+/// Zero-copy slice of a leaf directory referenced by leaf entry `entry`.
+@inline(always)
+pub fn PmtilesZeroAllocView.leaf_dir_slice(
+    v: PmtilesZeroAllocView,
+    entry: DirEntry,
+) -> [u8] fails { PmtilesError } {
+    if !entry.is_leaf() {
+        fail .InvalidEntry
+    }
+    let (abs_start, abs_end) = resolve_section_entry_range(
+        v.header.leaf_dirs_offset,
+        v.header.leaf_dirs_bytes,
+        entry.offset,
+        entry.length,
+        v.data.len(),
+    )?
+    v.data[abs_start..abs_end]
+}
+
+/// Zero-copy slice of a tile payload referenced by non-leaf entry `entry`.
+@inline(always)
+pub fn PmtilesZeroAllocView.tile_slice(
+    v: PmtilesZeroAllocView,
+    entry: DirEntry,
+) -> [u8] fails { PmtilesError } {
+    if entry.is_leaf() {
+        fail .InvalidEntry
+    }
+    let (abs_start, abs_end) = resolve_section_entry_range(
+        v.header.tile_data_offset,
+        v.header.tile_data_bytes,
+        entry.offset,
+        entry.length,
+        v.data.len(),
+    )?
+    v.data[abs_start..abs_end]
+}
+
+/// Zero-allocation lookup of `tile_id` across root and up to `MAX_LEAF_DEPTH` (`3`)
+/// uncompressed leaf directories (with stack-based cycle detection).
+pub fn PmtilesZeroAllocView.find_entry(
+    v: PmtilesZeroAllocView,
+    tile_id: u64,
+) -> Option<DirEntry> fails { PmtilesError } {
+    if v.header.root_dir_bytes == 0u64 {
+        return .None
+    }
+    let .Some(cur) = find_tile_in_raw_dir(v.root_dir_slice(), tile_id)? else {
+        return .None
+    }
+    if !cur.is_leaf() {
+        return .Some(cur)
+    }
+
+    let visited: [u64; 4] = [0u64; 4]
+    let visited_count: u64 = 0u64
+    let depth: u8 = 0u8
+    let leaf_ptr: DirEntry = cur
+
+    loop {
+        if depth >= MAX_LEAF_DEPTH {
+            fail .LeafDepthExceeded { depth: depth + 1u8 }
+        }
+        let vi: u64 = 0u64
+        while vi < visited_count {
+            if visited[vi] == leaf_ptr.offset {
+                fail .LeafCycle { offset: leaf_ptr.offset }
+            }
+            vi += 1u64
+        }
+        visited[visited_count] = leaf_ptr.offset
+        visited_count += 1u64
+        depth += 1u8
+
+        let leaf_raw: [u8] = v.leaf_dir_slice(leaf_ptr)?
+        let .Some(found) = find_tile_in_raw_dir(leaf_raw, tile_id)? else {
+            return .None
+        }
+        if !found.is_leaf() {
+            return .Some(found)
+        }
+        leaf_ptr = found
+    }
+}
+
+/// Zero-allocation lookup returning the raw tile byte slice for Hilbert `tile_id`.
+pub fn PmtilesZeroAllocView.get_tile_by_id(
+    v: PmtilesZeroAllocView,
+    tile_id: u64,
+) -> Option<[u8]> fails { PmtilesError } {
+    let .Some(entry) = v.find_entry(tile_id)? else {
+        return .None
+    }
+    let sl: [u8] = v.tile_slice(entry)?
+    .Some(sl)
+}
+
+/// Zero-allocation lookup returning the raw tile byte slice for `(z, x, y)` (`z <= 26`).
+pub fn PmtilesZeroAllocView.get_tile(
+    v: PmtilesZeroAllocView,
+    z: u8,
+    x: u32,
+    y: u32,
+) -> Option<[u8]> fails { PmtilesError } {
+    let tile_id: u64 = zxy_to_tile_id(z, x, y)?
+    v.get_tile_by_id(tile_id)?
+}

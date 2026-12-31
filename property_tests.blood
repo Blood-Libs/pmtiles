@@ -1,0 +1,383 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs covering Hilbert curve bijection,
+/// 127-byte header parse/serialize, `DirEntryIter`, `find_tile_in_raw_dir`,
+/// `decode_directory_into`, `find_tile_in_entries`, and `PmtilesZeroAllocView` root->leaf->tile
+/// lookup, plus `std.Tape` property-based tests and zero-trap fuzzing on arbitrary/mutated bytes.
+namespace pmtiles
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_hilbert_and_header_kernel(hdr_bytes: [u8]) -> u64 fails { PmtilesError } {
+    let acc: u64 = 0u64
+
+    // Hilbert zxy -> tile_id -> zxy + parent + children across zooms 0..=26
+    let z: u8 = 0u8
+    while z <= MAX_ZOOM {
+        let m: u32 = ((1u64 << z.to_u64()) - 1u64).to_u32()
+        let x: u32 = m >> 1u32
+        let y: u32 = m >> 2u32
+        let tid: u64 = zxy_to_tile_id(z, x, y)?
+        let back: TileCoord = tile_id_to_zxy(tid)?
+        if back.z != z || back.x != x || back.y != y {
+            fail PmtilesError.InvalidTileId { tile_id: tid }
+        }
+        acc = acc + tid + back.x.to_u64() + back.y.to_u64()
+        if parent_tile_id(tid)? is .Some(p) {
+            acc = acc + p
+        }
+        if z < MAX_ZOOM {
+            let kids: [u64; 4] = children_tile_ids(tid)?
+            acc = acc + kids[0u64] + kids[3u64]
+        }
+        z += 1u8
+    }
+
+    // 127-byte Header parse + validate + zero-alloc write_header_into round-trip
+    let h: Header = Header.parse(hdr_bytes)?
+    let out: [u8; 127] = [0u8; 127]
+    let written: u64 = write_header_into(h, mut out)?
+    let h2: Header = Header.parse(out)?
+    if h2 != h {
+        fail .InvalidHeader
+    }
+    acc + written + h2.root_dir_bytes + h2.tile_data_bytes
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_archive_and_directory_kernel(
+    archive: [u8],
+    query_ids: [u64],
+) -> u64 fails { PmtilesError } {
+    let view: PmtilesZeroAllocView = PmtilesZeroAllocView.parse(archive)?
+    let root_raw: [u8] = view.root_dir_slice()
+
+    // 1. Stream root directory via DirEntryIter (0 allocs)
+    let acc: u64 = view.metadata_slice().len()
+    let rit: DirEntryIter = DirEntryIter.new(root_raw)?
+    loop {
+        let .Some(re) = rit.next()? else { break }
+        acc = acc + re.tile_id + re.offset + re.length.to_u64()
+    }
+
+    // 2. Decode root directory into stack buffer + binary search (0 allocs)
+    let root_buf: [DirEntry; 32] = [DirEntry.empty(); 32]
+    let root_cnt: u64 = decode_directory_into(root_raw, mut root_buf)?
+    let leaf_buf: [DirEntry; 256] = [DirEntry.empty(); 256]
+
+    let qi: u64 = 0u64
+    let qn: u64 = query_ids.len()
+    while qi < qn {
+        let tid: u64 = query_ids[qi]
+        // Path A: PmtilesZeroAllocView root -> leaf -> tile slice (uses find_tile_in_raw_dir)
+        if view.get_tile_by_id(tid)? is .Some(tile_bytes) {
+            let bi: u64 = 0u64
+            while bi < tile_bytes.len() {
+                acc = acc + tile_bytes[bi].to_u64()
+                bi += 1u64
+            }
+        }
+        // Path B: decode_directory_into + O(log N) binary search find_tile_in_entries
+        if find_tile_in_entries(root_buf[0u64..root_cnt], tid) is .Some(re) {
+            if re.is_leaf() {
+                let leaf_raw: [u8] = view.leaf_dir_slice(re)?
+                let lcnt: u64 = decode_directory_into(leaf_raw, mut leaf_buf)?
+                if find_tile_in_entries(leaf_buf[0u64..lcnt], tid) is .Some(le) {
+                    acc = acc + le.offset + le.length.to_u64()
+                }
+            } else {
+                acc = acc + re.offset + re.length.to_u64()
+            }
+        }
+        qi += 1u64
+    }
+
+    acc
+}
+
+test "budget_zero_alloc_hilbert_and_header" {
+    let hdr_bytes: [u8; 127] = Header.default_v3(.Mvt, .None, .None).to_bytes()?
+    let score: u64 = zero_alloc_hilbert_and_header_kernel(hdr_bytes)?
+    assert score > 0u64
+}
+
+test "budget_zero_alloc_two_level_root_leaf_lookup" {
+    let cfg: PmtilesWriterConfig = PmtilesWriterConfig.new(.Mvt)
+    cfg.internal_compression = .None
+    cfg.tile_compression = .None
+    cfg.max_root_dir_bytes = 48u64 // Force root -> leaf directories!
+    cfg.metadata_json = "{\"zero_alloc\":true}"
+
+    let w: PmtilesWriter = PmtilesWriter.new(cfg)
+    let i: u64 = 0u64
+    while i < 80u64 {
+        let tid: u64 = i * 4u64
+        let payload: [u8; 8] = [
+            (i & 0xFFu64).to_u8(),
+            ((i * 3u64) & 0xFFu64).to_u8(),
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8,
+        ]
+        w.add_tile_by_id(tid, payload)?
+        if i % 4u64 == 0u64 {
+            w.add_tile_by_id(tid + 1u64, payload)?
+        }
+        i += 1u64
+    }
+    let archive: Vec<u8> = w.finish()?
+
+    let queries: [u64; 10] = [0u64, 1u64, 2u64, 16u64, 17u64, 120u64, 200u64, 316u64, 317u64, 999u64]
+    let score: u64 = zero_alloc_archive_and_directory_kernel(archive.view_of(), queries)?
+    assert score > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. Property-Based Tests (`std.Tape`)
+// ---------------------------------------------------------------------------
+
+priv fn draw_bytes_prop(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+test "prop_hilbert_bijection_and_quadtree_all_zooms" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..80u64 {
+        let z: u8 = t.pick(27u64).to_u8()
+        let dim: u64 = 1u64 << z.to_u64()
+        let x: u32 = t.pick(dim).to_u32()
+        let y: u32 = t.pick(dim).to_u32()
+
+        let tid: u64 = zxy_to_tile_id(z, x, y)?
+        assert tid <= MAX_TILE_ID
+        let back: TileCoord = tile_id_to_zxy(tid)?
+        assert back.z == z && back.x == x && back.y == y
+
+        if z > 0u8 {
+            let pid: u64 = parent_tile_id(tid)? ?? fail PmtilesError.InvalidTileId { tile_id: tid }
+            let pcoord: TileCoord = tile_id_to_zxy(pid)?
+            assert pcoord.z == z - 1u8 && pcoord.x == (x >> 1u32) && pcoord.y == (y >> 1u32)
+        } else {
+            assert parent_tile_id(tid)? == .None
+        }
+
+        if z < MAX_ZOOM {
+            let kids: [u64; 4] = children_tile_ids(tid)?
+            assert kids[1u64] == kids[0u64] + 1u64
+            assert kids[2u64] == kids[0u64] + 2u64
+            assert kids[3u64] == kids[0u64] + 3u64
+            assert parent_tile_id(kids[t.pick(4u64)])? == .Some(tid)
+        }
+    }
+}
+
+test "prop_directory_roundtrip_and_lookup_parity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..20u64 {
+        let n: u64 = 1u64 + t.pick(24u64)
+        let entries: Vec<DirEntry> = Vec.with_capacity<DirEntry>(n)
+        let cur_id: u64 = t.pick(50u64)
+        let cur_off: u64 = 0u64
+        let i: u64 = 0u64
+        while i < n {
+            let rl: u32 = (1u64 + t.pick(4u64)).to_u32()
+            let len: u32 = (1u64 + t.pick(500u64)).to_u32()
+            let contiguous: bool = t.pick(2u64) == 0u64
+            let off: u64 = if contiguous { cur_off } else { cur_off + t.pick(200u64) }
+            entries.push(DirEntry {
+                tile_id: cur_id,
+                offset: off,
+                length: len,
+                run_length: rl,
+            })
+            cur_id += rl.to_u64() + t.pick(6u64)
+            cur_off = off + len.to_u64()
+            i += 1u64
+        }
+
+        let wire: Vec<u8> = serialize_directory(entries.view_of())?
+        assert wire.len() == serialized_directory_size(entries.view_of())?
+
+        let decoded: Directory = Directory.decode(wire.view_of())?
+        assert decoded.len() == n
+
+        let stack_buf: [DirEntry; 32] = [DirEntry.empty(); 32]
+        let cnt: u64 = decode_directory_into(wire.view_of(), mut stack_buf)?
+        assert cnt == n
+
+        let it: DirEntryIter = DirEntryIter.new(wire.view_of())?
+        let k: u64 = 0u64
+        loop {
+            let .Some(e) = it.next()? else { break }
+            assert e == entries[k]
+            assert decoded.entries[k] == e
+            assert stack_buf[k] == e
+            k += 1u64
+        }
+        assert k == n
+
+        // Probe random tile IDs within and outside range
+        for _ in 0u64..16u64 {
+            let q: u64 = t.pick(cur_id + 10u64)
+            let r_bin: Option<DirEntry> = decoded.find_tile(q)
+            let r_raw: Option<DirEntry> = find_tile_in_raw_dir(wire.view_of(), q)?
+            let r_stk: Option<DirEntry> = find_tile_in_entries(stack_buf[0u64..cnt], q)
+            assert r_bin == r_raw
+            assert r_bin == r_stk
+        }
+    }
+}
+
+test "prop_writer_archive_roundtrip_none_and_gzip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..8u64 {
+        let use_gzip: bool = t.pick(2u64) == 0u64
+        let comp: Compression = if use_gzip { .Gzip } else { .None }
+        let cfg: PmtilesWriterConfig = PmtilesWriterConfig.new(.Mvt)
+        cfg.internal_compression = comp
+        cfg.tile_compression = comp
+        cfg.max_root_dir_bytes = if t.pick(2u64) == 0u64 { 48u64 } else { MAX_ROOT_DIR_BYTES }
+
+        let w: PmtilesWriter = PmtilesWriter.new(cfg)
+        let n: u64 = 1u64 + t.pick(25u64)
+        let ids: Vec<u64> = Vec.with_capacity<u64>(n)
+        let payloads: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(n)
+
+        let cur_id: u64 = t.pick(10u64)
+        let shared: Vec<u8> = [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8]
+        let i: u64 = 0u64
+        while i < n {
+            cur_id += 1u64 + t.pick(3u64)
+            let body: Vec<u8> = if t.pick(3u64) == 0u64 {
+                shared.clone()
+            } else {
+                let b: Vec<u8> = draw_bytes_prop(mut t, 48u64)
+                if b.is_empty() {
+                    b.push(0x42u8)
+                }
+                move b
+            }
+            w.add_tile_by_id(cur_id, body.view_of())?
+            ids.push(cur_id)
+            payloads.push(move body)
+            i += 1u64
+        }
+
+        let archive_bytes: Vec<u8> = w.finish()?
+        let ar: PmtilesArchive = PmtilesArchive.open(archive_bytes.view_of())?
+        assert ar.header.n_addressed_tiles == n
+        assert ar.header.clustered
+
+        let j: u64 = 0u64
+        while j < n {
+            let got: Vec<u8> = ar.get_tile_decompressed_by_id(ids[j])? ?? fail PmtilesError.InvalidEntry
+            assert slice_eq(got.view_of(), payloads[j].view_of())
+            j += 1u64
+        }
+        assert ar.get_tile_decompressed_by_id(cur_id + 100u64)?.is_none()
+
+        if !use_gzip {
+            let view: PmtilesZeroAllocView = PmtilesZeroAllocView.parse(archive_bytes.view_of())?
+            let k: u64 = 0u64
+            while k < n {
+                let got_sl: [u8] = view.get_tile_by_id(ids[k])? ?? fail PmtilesError.InvalidEntry
+                assert slice_eq(got_sl, payloads[k].view_of())
+                k += 1u64
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzzing on Arbitrary & Mutated Bytes (`std.Tape`)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn fuzz_try_pmtiles(buf: [u8]) -> u64 {
+    let acc: u64 = 0u64
+
+    if (try Directory.decode(buf)) is .Ok(dir) {
+        acc = acc + dir.len()
+        if dir.find_tile(0u64) is .Some(e) {
+            acc = acc + e.offset
+        }
+    }
+
+    if (try find_tile_in_raw_dir(buf, 7u64)) is .Ok(.Some(e)) {
+        acc = acc + e.length.to_u64()
+    }
+
+    if (try PmtilesZeroAllocView.parse(buf)) is .Ok(view) {
+        if (try view.get_tile_by_id(0u64)) is .Ok(.Some(sl)) {
+            acc = acc + sl.len()
+        }
+        if (try view.get_tile(1u8, 0u32, 0u32)) is .Ok(.Some(sl)) {
+            acc = acc + sl.len()
+        }
+    }
+
+    if (try PmtilesArchive.open_with_limit(buf, 65_536u64)) is .Ok(ar) {
+        if (try ar.get_metadata_json()) is .Ok(m) {
+            acc = acc + m.len()
+        }
+        if (try ar.get_tile_decompressed_by_id(0u64)) is .Ok(.Some(t)) {
+            acc = acc + t.len()
+        }
+        let it: TileArchiveIter = ar.iter_all_tiles()
+        let seen: u64 = 0u64
+        loop {
+            if seen >= 32u64 {
+                break
+            }
+            let step: Result<Option<DirEntry>, PmtilesError> = try it.next()
+            let .Ok(.Some(e)) = step else { break }
+            acc = acc + e.tile_id
+            seen += 1u64
+        }
+    }
+
+    acc
+}
+
+test "fuzz_pmtiles_arbitrary_and_mutated_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Build a valid base archive with leaf dirs & gzip to mutate
+    let cfg: PmtilesWriterConfig = PmtilesWriterConfig.new(.Mvt)
+    cfg.internal_compression = .None
+    cfg.tile_compression = .None
+    cfg.max_root_dir_bytes = 32u64
+    let w: PmtilesWriter = PmtilesWriter.new(cfg)
+    let i: u64 = 0u64
+    while i < 20u64 {
+        w.add_tile_by_id(i * 2u64, [i.to_u8(), 0x55u8, 0xAAu8])?
+        i += 1u64
+    }
+    let base: Vec<u8> = w.finish()?
+
+    for _ in 0u64..32u64 {
+        // Pure arbitrary short buffers
+        let raw: Vec<u8> = draw_bytes_prop(mut t, 256u64)
+        let _ = fuzz_try_pmtiles(raw.view_of())
+
+        // Mutated valid archive with random byte flips + random truncation
+        let mutated: Vec<u8> = base.clone()
+        let mlen: u64 = mutated.len()
+        let flips: u64 = 1u64 + t.pick(8u64)
+        let fi: u64 = 0u64
+        while fi < flips {
+            let pos: u64 = t.pick(mlen)
+            mutated[pos] = t.pick(256u64).to_u8()
+            fi += 1u64
+        }
+        let trunc: u64 = t.pick(mlen + 1u64)
+        let _ = fuzz_try_pmtiles(mutated.view_of()[0u64..trunc])
+    }
+}

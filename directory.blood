@@ -1,0 +1,667 @@
+/// PMTiles v3 LEB128 varint columnar directory codec, O(log N) binary search,
+/// canonical serializer (contiguous offset -> 0 optimization), and proven zero-allocation
+/// streaming/lookup (`DirEntryIter`, `find_tile_in_raw_dir`, `decode_directory_into`).
+namespace pmtiles
+
+// ---------------------------------------------------------------------------
+// Unsigned LEB128 Varint (`u64`) Codec — Overflow-Safe, Zero-Alloc
+// ---------------------------------------------------------------------------
+
+/// Decode an unsigned LEB128 `u64` varint starting at `data[pos]`, returning `(value, next_pos)`.
+/// Rejects truncated streams, >10-byte encodings, and 10th-byte values > `0x01` (u64 overflow).
+@inline(always)
+pub fn read_varint(data: [u8], pos: u64) -> (u64, u64) fails { PmtilesError } {
+    let n: u64 = data.len()
+    if pos >= n {
+        fail .Truncated { needed: pos + 1u64, available: n }
+    }
+    // Fast path: 1-byte varint (< 128), covering the vast majority of deltas/runs/contiguous offsets.
+    let b0: u8 = data[pos]
+    if b0 < 0x80u8 {
+        return (b0.to_u64(), pos + 1u64)
+    }
+
+    let val: u64 = (b0 & 0x7Fu8).to_u64()
+    let shift: u64 = 7u64
+    let i: u64 = pos + 1u64
+    while i < n {
+        let b: u8 = data[i]
+        i += 1u64
+        if shift == 63u64 {
+            if b > 0x01u8 {
+                fail .VarintOverflow
+            }
+            val = val | (b.to_u64() << 63u64)
+            return (val, i)
+        }
+        val = val | ((b & 0x7Fu8).to_u64() << shift)
+        if b < 0x80u8 {
+            return (val, i)
+        }
+        shift += 7u64
+    }
+    fail .Truncated { needed: i + 1u64, available: n }
+}
+
+/// Skip one valid LEB128 `u64` varint starting at `data[pos]`, returning `next_pos`.
+@inline(always)
+priv fn skip_varint(data: [u8], pos: u64) -> u64 fails { PmtilesError } {
+    let (_, next) = read_varint(data, pos)?
+    next
+}
+
+/// Compute the encoded LEB128 byte length of `val` (`1..=10`).
+@inline(always)
+pub fn varint_len(val: u64) -> u64 {
+    let v: u64 = val
+    let len: u64 = 1u64
+    while v >= 0x80u64 {
+        v = v >> 7u64
+        len += 1u64
+    }
+    len
+}
+
+/// Encode `val` as LEB128 into `out[pos..]` with **0 heap allocations**, returning `next_pos`.
+@inline(always)
+pub fn write_varint_into(val: u64, mut out: [u8], pos: u64) -> u64 fails { PmtilesError } {
+    let cap: u64 = out.len()
+    let v: u64 = val
+    let p: u64 = pos
+    loop {
+        if p >= cap {
+            fail .BufferTooSmall { needed: p + 1u64, available: cap }
+        }
+        if v < 0x80u64 {
+            out[p] = v.to_u8()
+            return p + 1u64
+        }
+        out[p] = ((v & 0x7Fu64) | 0x80u64).to_u8()
+        v = v >> 7u64
+        p += 1u64
+    }
+}
+
+/// Append LEB128-encoded `val` onto `out`.
+@inline(always)
+pub fn push_varint(mut out: std.bytes.Bytes, val: u64) {
+    let v: u64 = val
+    loop {
+        if v < 0x80u64 {
+            out.push_byte(v.to_u8())
+            return
+        }
+        out.push_byte(((v & 0x7Fu64) | 0x80u64).to_u8())
+        v = v >> 7u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Directory Entry & Columnar Codec
+// ---------------------------------------------------------------------------
+
+/// A single entry in a PMTiles v3 root or leaf directory.
+///
+/// - `run_length == 0`: pointer to a leaf directory at `header.leaf_dirs_offset + offset`
+///   of length `length` bytes, covering tile IDs starting at `tile_id`.
+/// - `run_length >= 1`: run of `run_length` consecutive tile IDs `[tile_id, tile_id + run_length)`
+///   sharing the tile payload at `header.tile_data_offset + offset` of length `length` bytes.
+@derive(Copy, Eq, Show)
+pub struct DirEntry {
+    pub tile_id: u64
+    pub offset: u64
+    pub length: u32
+    pub run_length: u32
+}
+
+/// Construct a zeroed placeholder `DirEntry` (useful for stack buffers passed to `decode_directory_into`).
+@inline(always)
+pub fn DirEntry.empty() -> DirEntry {
+    DirEntry {
+        tile_id: 0u64,
+        offset: 0u64,
+        length: 0u32,
+        run_length: 0u32,
+    }
+}
+
+/// Returns `true` if this entry points to a leaf directory (`run_length == 0`).
+@inline(always)
+pub fn DirEntry.is_leaf(e: DirEntry) -> bool {
+    e.run_length == 0u32
+}
+
+/// Returns `true` if this non-leaf entry's run covers `tile_id`.
+@inline(always)
+pub fn DirEntry.contains_tile(e: DirEntry, tile_id: u64) -> bool {
+    e.run_length > 0u32
+        && tile_id >= e.tile_id
+        && (tile_id - e.tile_id) < e.run_length.to_u64()
+}
+
+/// Validate a decoded entry's run-length range against `MAX_TILE_ID_U64`.
+@inline(always)
+priv fn checked_add_entry_u64(a: u64, b: u64) -> u64 fails { PmtilesError } {
+    if b > std.u64.MAX - a {
+        fail .InvalidEntry
+    }
+    a + b
+}
+
+@inline(always)
+priv fn checked_u32_entry(v: u64) -> u32 fails { PmtilesError } {
+    if v > 4_294_967_295u64 {
+        fail .InvalidEntry
+    }
+    v.to_u32()
+}
+
+@inline(always)
+priv fn validate_entry_run(tile_id: u64, run_length: u32) fails { PmtilesError } {
+    if run_length > 0u32 {
+        let span: u64 = (run_length - 1u32).to_u64()
+        let last_id: u64 = checked_add_entry_u64(tile_id, span)?
+        if last_id > MAX_TILE_ID_U64 {
+            fail .InvalidEntry
+        }
+    }
+}
+
+/// Owned PMTiles v3 directory holding decoded `DirEntry` records in ascending `tile_id` order.
+pub struct Directory {
+    pub entries: Vec<DirEntry>
+}
+
+/// Create an empty `Directory`.
+pub fn Directory.empty() -> Directory {
+    Directory { entries: Vec.new<DirEntry>() }
+}
+
+/// Wrap an owned `Vec<DirEntry>` in a `Directory`.
+pub fn Directory.from_entries(move entries: Vec<DirEntry>) -> Directory {
+    Directory { entries: move entries }
+}
+
+/// Number of entries in this directory.
+@inline(always)
+pub fn Directory.len(d: Directory) -> u64 {
+    d.entries.len()
+}
+
+/// Returns `true` if this directory has zero entries.
+@inline(always)
+pub fn Directory.is_empty(d: Directory) -> bool {
+    d.entries.is_empty()
+}
+
+/// Decode a PMTiles v3 uncompressed columnar directory byte slice into an owned `Directory`.
+pub fn Directory.decode(raw: [u8]) -> Directory fails { PmtilesError } {
+    let (n_entries, p0) = read_varint(raw, 0u64)?
+    let remaining: u64 = raw.len() - p0
+    // Every entry requires at least 1 byte across each of its 4 columns.
+    if n_entries > remaining / 4u64 {
+        fail .InvalidDirectory
+    }
+    if n_entries == 0u64 {
+        return Directory.empty()
+    }
+
+    let entries: Vec<DirEntry> = Vec.with_capacity<DirEntry>(n_entries)
+    let pos: u64 = p0
+
+    // Column 1: tile_id deltas
+    let acc_id: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n_entries {
+        let (delta, np) = read_varint(raw, pos)?
+        pos = np
+        acc_id = checked_add_entry_u64(acc_id, delta)?
+        entries.push(DirEntry {
+            tile_id: acc_id,
+            offset: 0u64,
+            length: 0u32,
+            run_length: 0u32,
+        })
+        i += 1u64
+    }
+
+    // Column 2: run_lengths
+    i = 0u64
+    while i < n_entries {
+        let (rl64, np) = read_varint(raw, pos)?
+        pos = np
+        let rl: u32 = checked_u32_entry(rl64)?
+        validate_entry_run(entries[i].tile_id, rl)?
+        entries[i].run_length = rl
+        i += 1u64
+    }
+
+    // Column 3: lengths (must be > 0 and fit in u32)
+    i = 0u64
+    while i < n_entries {
+        let (len64, np) = read_varint(raw, pos)?
+        pos = np
+        if len64 == 0u64 || len64 > 4_294_967_295u64 {
+            fail .InvalidEntry
+        }
+        entries[i].length = len64.to_u32()
+        i += 1u64
+    }
+
+    // Column 4: offsets (0 => contiguous prev_offset + prev_length; else raw - 1)
+    let prev_off: u64 = 0u64
+    let prev_len: u64 = 0u64
+    i = 0u64
+    while i < n_entries {
+        let (raw_off, np) = read_varint(raw, pos)?
+        pos = np
+        let off: u64 = if raw_off == 0u64 {
+            if i == 0u64 {
+                fail .InvalidEntry
+            }
+            checked_add_entry_u64(prev_off, prev_len)?
+        } else {
+            raw_off - 1u64
+        }
+        entries[i].offset = off
+        prev_off = off
+        prev_len = entries[i].length.to_u64()
+        i += 1u64
+    }
+
+    Directory { entries: move entries }
+}
+
+/// Decode a PMTiles v3 uncompressed columnar directory directly into caller-provided `out`
+/// with **0 heap allocations**. Returns the number of decoded entries written to `out[0..count]`.
+pub fn decode_directory_into(raw: [u8], mut out: [DirEntry]) -> u64 fails { PmtilesError } {
+    let (n_entries, p0) = read_varint(raw, 0u64)?
+    let remaining: u64 = raw.len() - p0
+    if n_entries > remaining / 4u64 {
+        fail .InvalidDirectory
+    }
+    if n_entries > out.len() {
+        fail .BufferTooSmall { needed: n_entries, available: out.len() }
+    }
+    if n_entries == 0u64 {
+        return 0u64
+    }
+
+    let pos: u64 = p0
+
+    // Column 1: tile_id deltas
+    let acc_id: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n_entries {
+        let (delta, np) = read_varint(raw, pos)?
+        pos = np
+        acc_id = checked_add_entry_u64(acc_id, delta)?
+        out[i] = DirEntry {
+            tile_id: acc_id,
+            offset: 0u64,
+            length: 0u32,
+            run_length: 0u32,
+        }
+        i += 1u64
+    }
+
+    // Column 2: run_lengths
+    i = 0u64
+    while i < n_entries {
+        let (rl64, np) = read_varint(raw, pos)?
+        pos = np
+        let rl: u32 = checked_u32_entry(rl64)?
+        validate_entry_run(out[i].tile_id, rl)?
+        out[i].run_length = rl
+        i += 1u64
+    }
+
+    // Column 3: lengths
+    i = 0u64
+    while i < n_entries {
+        let (len64, np) = read_varint(raw, pos)?
+        pos = np
+        if len64 == 0u64 || len64 > 4_294_967_295u64 {
+            fail .InvalidEntry
+        }
+        out[i].length = len64.to_u32()
+        i += 1u64
+    }
+
+    // Column 4: offsets
+    let prev_off: u64 = 0u64
+    let prev_len: u64 = 0u64
+    i = 0u64
+    while i < n_entries {
+        let (raw_off, np) = read_varint(raw, pos)?
+        pos = np
+        let off: u64 = if raw_off == 0u64 {
+            if i == 0u64 {
+                fail .InvalidEntry
+            }
+            checked_add_entry_u64(prev_off, prev_len)?
+        } else {
+            raw_off - 1u64
+        }
+        out[i].offset = off
+        prev_off = off
+        prev_len = out[i].length.to_u64()
+        i += 1u64
+    }
+
+    n_entries
+}
+
+/// O(log N) binary search over a sorted `DirEntry` slice respecting `run_length` and leaf pointers.
+/// Guaranteed zero heap allocations.
+@inline(always)
+pub fn find_tile_in_entries(entries: [DirEntry], tile_id: u64) -> Option<DirEntry> {
+    let n: u64 = entries.len()
+    if n == 0u64 {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        if entries[mid].tile_id <= tile_id {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 {
+        return .None
+    }
+    let cand: DirEntry = entries[lo - 1u64]
+    if cand.run_length == 0u32 {
+        return .Some(cand)
+    }
+    if (tile_id - cand.tile_id) < cand.run_length.to_u64() {
+        return .Some(cand)
+    }
+    .None
+}
+
+/// O(log N) binary search on an owned `Directory` respecting `run_length` and leaf pointers.
+@inline(always)
+pub fn Directory.find_tile(d: Directory, tile_id: u64) -> Option<DirEntry> {
+    find_tile_in_entries(d.entries.view_of(), tile_id)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Raw Directory Streaming & Lookup (`Compression::None`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` streaming iterator over a raw uncompressed PMTiles v3
+/// columnar directory slice.
+///
+/// Pre-locates the 4 column starting positions in `DirEntryIter.new(raw)` with **0 heap
+/// allocations**, then decodes one entry per `.next()` call in O(1) across all 4 columns.
+@derive(Copy)
+pub struct DirEntryIter {
+    priv raw: [u8]
+    priv total: u64
+    priv index: u64
+    priv id_pos: u64
+    priv run_pos: u64
+    priv len_pos: u64
+    priv off_pos: u64
+    priv prev_tile_id: u64
+    priv prev_offset: u64
+    priv prev_length: u64
+}
+
+/// Construct a zero-alloc `DirEntryIter` over an uncompressed PMTiles v3 directory slice.
+pub fn DirEntryIter.new(raw: [u8]) -> DirEntryIter fails { PmtilesError } {
+    let (n_entries, id_start) = read_varint(raw, 0u64)?
+    let remaining: u64 = raw.len() - id_start
+    if n_entries > remaining / 4u64 {
+        fail .InvalidDirectory
+    }
+    if n_entries == 0u64 {
+        return DirEntryIter {
+            raw: raw,
+            total: 0u64,
+            index: 0u64,
+            id_pos: id_start,
+            run_pos: id_start,
+            len_pos: id_start,
+            off_pos: id_start,
+            prev_tile_id: 0u64,
+            prev_offset: 0u64,
+            prev_length: 0u64,
+        }
+    }
+
+    // Advance across column 1 (tile_id deltas)
+    let pos: u64 = id_start
+    let i: u64 = 0u64
+    while i < n_entries {
+        pos = skip_varint(raw, pos)?
+        i += 1u64
+    }
+    let run_start: u64 = pos
+
+    // Advance across column 2 (run_lengths)
+    i = 0u64
+    while i < n_entries {
+        pos = skip_varint(raw, pos)?
+        i += 1u64
+    }
+    let len_start: u64 = pos
+
+    // Advance across column 3 (lengths)
+    i = 0u64
+    while i < n_entries {
+        pos = skip_varint(raw, pos)?
+        i += 1u64
+    }
+    let off_start: u64 = pos
+
+    DirEntryIter {
+        raw: raw,
+        total: n_entries,
+        index: 0u64,
+        id_pos: id_start,
+        run_pos: run_start,
+        len_pos: len_start,
+        off_pos: off_start,
+        prev_tile_id: 0u64,
+        prev_offset: 0u64,
+        prev_length: 0u64,
+    }
+}
+
+/// Total number of entries in the directory being streamed.
+@inline(always)
+pub fn DirEntryIter.len(it: DirEntryIter) -> u64 {
+    it.total
+}
+
+/// Number of entries not yet yielded.
+@inline(always)
+pub fn DirEntryIter.remaining(it: DirEntryIter) -> u64 {
+    it.total - it.index
+}
+
+/// Decode and yield the next `DirEntry` from the 4 parallel columnar cursors (0 heap allocs).
+pub fn DirEntryIter.next(mut it: DirEntryIter) -> Option<DirEntry> fails { PmtilesError } {
+    if it.index >= it.total {
+        return .None
+    }
+
+    let (delta, next_id_pos) = read_varint(it.raw, it.id_pos)?
+    let tile_id: u64 = checked_add_entry_u64(it.prev_tile_id, delta)?
+
+    let (rl64, next_run_pos) = read_varint(it.raw, it.run_pos)?
+    let rl: u32 = checked_u32_entry(rl64)?
+    validate_entry_run(tile_id, rl)?
+
+    let (len64, next_len_pos) = read_varint(it.raw, it.len_pos)?
+    if len64 == 0u64 || len64 > 4_294_967_295u64 {
+        fail .InvalidEntry
+    }
+    let length: u32 = len64.to_u32()
+
+    let (raw_off, next_off_pos) = read_varint(it.raw, it.off_pos)?
+    let offset: u64 = if raw_off == 0u64 {
+        if it.index == 0u64 {
+            fail .InvalidEntry
+        }
+        checked_add_entry_u64(it.prev_offset, it.prev_length)?
+    } else {
+        raw_off - 1u64
+    }
+
+    it.index += 1u64
+    it.id_pos = next_id_pos
+    it.run_pos = next_run_pos
+    it.len_pos = next_len_pos
+    it.off_pos = next_off_pos
+    it.prev_tile_id = tile_id
+    it.prev_offset = offset
+    it.prev_length = len64
+
+    .Some(DirEntry {
+        tile_id: tile_id,
+        offset: offset,
+        length: length,
+        run_length: rl,
+    })
+}
+
+/// Look up `tile_id` directly inside an uncompressed PMTiles v3 directory slice `[u8]` with
+/// **0 heap allocations** (works for directories of arbitrary size without allocating `Vec`).
+pub fn find_tile_in_raw_dir(raw: [u8], tile_id: u64) -> Option<DirEntry> fails { PmtilesError } {
+    let it: DirEntryIter = DirEntryIter.new(raw)?
+    let prev: Option<DirEntry> = .None
+    loop {
+        let .Some(entry) = it.next()? else { break }
+        if entry.tile_id == tile_id {
+            return .Some(entry)
+        }
+        if entry.tile_id > tile_id {
+            break
+        }
+        prev = .Some(entry)
+    }
+    if prev is .Some(cand) {
+        if cand.run_length == 0u32 {
+            return .Some(cand)
+        }
+        if (tile_id - cand.tile_id) < cand.run_length.to_u64() {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Canonical Columnar Directory Serialization
+// ---------------------------------------------------------------------------
+
+/// Compute the exact uncompressed byte size of `entries` when serialized in PMTiles v3
+/// columnar format (optimizing contiguous offsets to `0`), with **0 heap allocations**.
+pub fn serialized_directory_size(entries: [DirEntry]) -> u64 fails { PmtilesError } {
+    let n: u64 = entries.len()
+    let total: u64 = varint_len(n)
+    let prev_id: u64 = 0u64
+    let prev_off: u64 = 0u64
+    let prev_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let e: DirEntry = entries[i]
+        if i > 0u64 && e.tile_id < prev_id {
+            fail .UnsortedEntries
+        }
+        if e.length == 0u32 {
+            fail .InvalidEntry
+        }
+        let delta: u64 = e.tile_id - prev_id
+        let off_val: u64 = if i > 0u64 && e.offset == prev_off + prev_len {
+            0u64
+        } else {
+            checked_add_u64(e.offset, 1u64)?
+        }
+        total += varint_len(delta)
+        total += varint_len(e.run_length.to_u64())
+        total += varint_len(e.length.to_u64())
+        total += varint_len(off_val)
+        prev_id = e.tile_id
+        prev_off = e.offset
+        prev_len = e.length.to_u64()
+        i += 1u64
+    }
+    total
+}
+
+/// Append the canonical PMTiles v3 columnar encoding of `entries` onto `out`,
+/// optimizing contiguous offsets (`entry.offset == prev_offset + prev_length`) to `0`.
+pub fn serialize_directory_into(entries: [DirEntry], mut out: std.bytes.Bytes) fails { PmtilesError } {
+    let n: u64 = entries.len()
+    push_varint(mut out, n)
+    if n == 0u64 {
+        return
+    }
+
+    // Column 1: tile_id deltas
+    let prev_id: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let e: DirEntry = entries[i]
+        if i > 0u64 && e.tile_id < prev_id {
+            fail .UnsortedEntries
+        }
+        if e.length == 0u32 {
+            fail .InvalidEntry
+        }
+        push_varint(mut out, e.tile_id - prev_id)
+        prev_id = e.tile_id
+        i += 1u64
+    }
+
+    // Column 2: run_lengths
+    i = 0u64
+    while i < n {
+        push_varint(mut out, entries[i].run_length.to_u64())
+        i += 1u64
+    }
+
+    // Column 3: lengths
+    i = 0u64
+    while i < n {
+        push_varint(mut out, entries[i].length.to_u64())
+        i += 1u64
+    }
+
+    // Column 4: offsets (contiguous -> 0, otherwise offset + 1)
+    let prev_off: u64 = 0u64
+    let prev_len: u64 = 0u64
+    i = 0u64
+    while i < n {
+        let e: DirEntry = entries[i]
+        let enc_off: u64 = if i > 0u64 && e.offset == prev_off + prev_len {
+            0u64
+        } else {
+            checked_add_u64(e.offset, 1u64)?
+        }
+        push_varint(mut out, enc_off)
+        prev_off = e.offset
+        prev_len = e.length.to_u64()
+        i += 1u64
+    }
+}
+
+/// Serialize `entries` into a canonical PMTiles v3 columnar directory `Vec<u8>`.
+pub fn serialize_directory(entries: [DirEntry]) -> Vec<u8> fails { PmtilesError } {
+    let sz: u64 = serialized_directory_size(entries)?
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sz)
+    serialize_directory_into(entries, mut buf)?
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Serialize this `Directory` into a canonical PMTiles v3 columnar directory `Vec<u8>`.
+pub fn Directory.serialize(d: Directory) -> Vec<u8> fails { PmtilesError } {
+    serialize_directory(d.entries.view_of())?
+}

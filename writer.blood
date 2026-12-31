@@ -1,0 +1,397 @@
+/// Canonical clustered & deduplicating Protomaps PMTiles v3 Archive Writer (`PmtilesWriter`).
+///
+/// Features:
+/// - Hilbert-order sorting (always produces `clustered = true` archives) with duplicate
+///   `tile_id` rejection.
+/// - Content-hash deduplication (BLAKE3 fingerprint + exact byte-equality verification)
+///   plus consecutive run-length collapsing (`run_length > 1`).
+/// - Automatic root -> leaf directory splitting whenever the compressed root directory
+///   exceeds `max_root_dir_bytes` (default `16,257` bytes = `16 KiB - 127 B`).
+/// - `Compression.None`, `Compression.Gzip`, and `Compression.Zstd` for both directories/metadata
+///   and tiles (plus `precompressed_tiles` passthrough mode).
+/// - Tightly packed canonical layout `[Header 127B][RootDir][Metadata][LeafDirs][TileData]`
+///   100% readable by upstream Rust `pmtiles`, `go-pmtiles`, and `pmtiles.js`.
+namespace pmtiles
+
+/// Configuration for `PmtilesWriter`.
+pub struct PmtilesWriterConfig {
+    pub tile_type: TileType
+    pub tile_compression: Compression
+    pub internal_compression: Compression
+    pub metadata_json: str
+    pub auto_zoom_range: bool
+    pub min_zoom: u8
+    pub max_zoom: u8
+    pub min_lon_e7: i32
+    pub min_lat_e7: i32
+    pub max_lon_e7: i32
+    pub max_lat_e7: i32
+    pub center_zoom: u8
+    pub center_lon_e7: i32
+    pub center_lat_e7: i32
+    pub max_root_dir_bytes: u64
+    pub precompressed_tiles: bool
+}
+
+/// Create a default `PmtilesWriterConfig` (`internal_compression = Gzip`, `tile_compression = None`,
+/// world Web Mercator bounds, `metadata_json = "{}"`, `max_root_dir_bytes = 16,257`).
+pub fn PmtilesWriterConfig.new(tile_type: TileType) -> PmtilesWriterConfig {
+    PmtilesWriterConfig {
+        tile_type: tile_type,
+        tile_compression: .None,
+        internal_compression: .Gzip,
+        metadata_json: "{}",
+        auto_zoom_range: true,
+        min_zoom: 0u8,
+        max_zoom: 0u8,
+        min_lon_e7: MIN_LON_E7,
+        min_lat_e7: -850_511_290i32,
+        max_lon_e7: MAX_LON_E7,
+        max_lat_e7: 850_511_290i32,
+        center_zoom: 0u8,
+        center_lon_e7: 0i32,
+        center_lat_e7: 0i32,
+        max_root_dir_bytes: MAX_ROOT_DIR_BYTES,
+        precompressed_tiles: false,
+    }
+}
+
+priv struct PendingTile {
+    priv tile_id: u64
+    priv payload: Vec<u8>
+}
+
+@derive(Copy, Eq)
+priv struct StoredContent {
+    priv offset: u64
+    priv length: u32
+}
+
+/// In-memory canonical PMTiles v3 archive builder.
+pub struct PmtilesWriter {
+    pub config: PmtilesWriterConfig
+    priv tiles: Vec<PendingTile>
+}
+
+/// Create a new `PmtilesWriter` with the given configuration.
+pub fn PmtilesWriter.new(config: PmtilesWriterConfig) -> PmtilesWriter {
+    PmtilesWriter {
+        config: config.clone(),
+        tiles: Vec.new<PendingTile>(),
+    }
+}
+
+/// Number of non-empty tiles queued in this writer so far.
+pub fn PmtilesWriter.tile_count(w: PmtilesWriter) -> u64 {
+    w.tiles.len()
+}
+
+/// Add a tile at `(z, x, y)` (`z <= 26`). Empty payloads are ignored per the PMTiles v3 spec.
+pub fn PmtilesWriter.add_tile(
+    mut w: PmtilesWriter,
+    z: u8,
+    x: u32,
+    y: u32,
+    payload: [u8],
+) fails { PmtilesError } {
+    let tile_id: u64 = zxy_to_tile_id(z, x, y)?
+    w.add_tile_by_id(tile_id, payload)?
+}
+
+/// Add a tile by Hilbert `tile_id` (`<= MAX_TILE_ID_U64`). Empty payloads are ignored per spec.
+pub fn PmtilesWriter.add_tile_by_id(
+    mut w: PmtilesWriter,
+    tile_id: u64,
+    payload: [u8],
+) fails { PmtilesError } {
+    if tile_id > MAX_TILE_ID_U64 {
+        fail .InvalidTileId { tile_id: tile_id }
+    }
+    if payload.is_empty() {
+        return
+    }
+    w.tiles.push(PendingTile {
+        tile_id: tile_id,
+        payload: slice_to_vec(payload),
+    })
+}
+
+/// Compute a 64-bit BLAKE3 content fingerprint for deduplication bucket lookup.
+priv fn content_fingerprint(bytes: [u8]) -> u64 {
+    let digest: [u8; 32] = std.hash.blake3(bytes)
+    std.bytes.load_u64_le(digest, 0u64)
+}
+
+/// Build root + leaf directories (compressed with `internal_compression`), splitting into
+/// leaf directories automatically whenever the compressed root exceeds `max_root_dir_bytes`.
+priv fn build_root_and_leaves(
+    entries: [DirEntry],
+    internal_compression: Compression,
+    max_root_dir_bytes: u64,
+) -> (Vec<u8>, Vec<u8>) fails { PmtilesError } {
+    if entries.is_empty() {
+        let empty_raw: Vec<u8> = serialize_directory([])?
+        let empty_comp: Vec<u8> = compress_payload(internal_compression, empty_raw.view_of())?
+        return (move empty_comp, Vec.new<u8>())
+    }
+
+    // Attempt 1: Single root directory with zero leaf directories.
+    let raw_all: Vec<u8> = serialize_directory(entries)?
+    let comp_all: Vec<u8> = compress_payload(internal_compression, raw_all.view_of())?
+    if comp_all.len() <= max_root_dir_bytes {
+        return (move comp_all, Vec.new<u8>())
+    }
+
+    // Attempt 2: Root contains leaf pointers only; grow leaf_size until compressed root fits.
+    let n: u64 = entries.len()
+    let leaf_size: u64 = n / 16u64
+    if leaf_size < 1u64 {
+        leaf_size = 1u64
+    }
+    if leaf_size > 4096u64 {
+        let alt: u64 = n / 3500u64
+        leaf_size = if alt > 4096u64 { alt } else { 4096u64 }
+    }
+
+    loop {
+        let root_entries: Vec<DirEntry> = Vec.new<DirEntry>()
+        let leaf_blob: std.bytes.Bytes = std.bytes.Bytes.new()
+        let start: u64 = 0u64
+        while start < n {
+            let end: u64 = start + leaf_size
+            if end > n {
+                end = n
+            }
+            let chunk: [DirEntry] = entries[start..end]
+            let leaf_raw: Vec<u8> = serialize_directory(chunk)?
+            let leaf_comp: Vec<u8> = compress_payload(internal_compression, leaf_raw.view_of())?
+            let leaf_off: u64 = leaf_blob.len()
+            let leaf_len: u32 = checked_u64_to_u32(leaf_comp.len())?
+            leaf_blob.push_bytes(leaf_comp.view_of())
+
+            root_entries.push(DirEntry {
+                tile_id: chunk[0u64].tile_id,
+                offset: leaf_off,
+                length: leaf_len,
+                run_length: 0u32,
+            })
+            start = end
+        }
+
+        let root_raw: Vec<u8> = serialize_directory(root_entries.view_of())?
+        let root_comp: Vec<u8> = compress_payload(internal_compression, root_raw.view_of())?
+        if root_comp.len() <= max_root_dir_bytes || leaf_size >= n {
+            if root_comp.len() > max_root_dir_bytes {
+                fail .InvalidWriterInput
+            }
+            return (move root_comp, std.bytes.Bytes.into_vec(move leaf_blob))
+        }
+
+        let step: u64 = leaf_size / 5u64
+        leaf_size += if step > 0u64 { step } else { 1u64 }
+    }
+}
+
+/// Finalize and encode the complete canonical PMTiles v3 archive into a `Vec<u8>`.
+///
+/// Sorts tiles in Hilbert order (`clustered = true`), deduplicates identical tile payloads
+/// (both globally via BLAKE3 + exact byte comparison and consecutively via `run_length`),
+/// splits directories into root + leaves when exceeding `max_root_dir_bytes`, and writes
+/// the canonical 127-byte header followed by `[RootDir][Metadata][LeafDirs][TileData]`.
+pub fn PmtilesWriter.finish(mut w: PmtilesWriter) -> Vec<u8> fails { PmtilesError } {
+    if w.config.max_root_dir_bytes == 0u64 {
+        fail .InvalidWriterInput
+    }
+    if w.config.metadata_json.is_empty() {
+        fail .InvalidMetadata
+    }
+
+    // 1. Sort all queued tiles by ascending Hilbert tile_id (clustered order).
+    w.tiles.sort_by { a, b => a.tile_id.cmp(b.tile_id) }
+
+    // Reject duplicate tile_ids after sorting.
+    let n_tiles: u64 = w.tiles.len()
+    let ci: u64 = 1u64
+    while ci < n_tiles {
+        if w.tiles[ci].tile_id == w.tiles[ci - 1u64].tile_id {
+            fail .DuplicateTileId { tile_id: w.tiles[ci].tile_id }
+        }
+        ci += 1u64
+    }
+
+    // 2. Compress (unless precompressed), content-deduplicate, and collapse consecutive runs.
+    let tile_data: std.bytes.Bytes = std.bytes.Bytes.new()
+    let stored: Vec<StoredContent> = Vec.new<StoredContent>()
+    let buckets: Map<u64, Vec<u64>> = Map.new<u64, Vec<u64>>()
+    let entries: Vec<DirEntry> = Vec.new<DirEntry>()
+
+    let min_z: u8 = 255u8
+    let max_z: u8 = 0u8
+    let n_addressed: u64 = 0u64
+
+    let ti: u64 = 0u64
+    while ti < n_tiles {
+        let tid: u64 = w.tiles[ti].tile_id
+        let z: u8 = tile_id_to_zxy_u64(tid)?.z
+        if z < min_z {
+            min_z = z
+        }
+        if z > max_z {
+            max_z = z
+        }
+
+        let wire_bytes: Vec<u8> = if w.config.precompressed_tiles {
+            slice_to_vec(w.tiles[ti].payload.view_of())
+        } else {
+            compress_payload(w.config.tile_compression, w.tiles[ti].payload.view_of())?
+        }
+        let wire_slice: [u8] = wire_bytes.view_of()
+        let wire_len_u32: u32 = checked_u64_to_u32(wire_slice.len())?
+        let fp: u64 = content_fingerprint(wire_slice)
+
+        // Probe existing content bucket with exact byte-equality check (zero collision risk).
+        let matched: Option<StoredContent> = .None
+        if buckets.get_view(fp) is .Some(bkt) {
+            let bi: u64 = 0u64
+            let bn: u64 = bkt.len()
+            while bi < bn {
+                let s_idx: u64 = bkt[bi]
+                let cand: StoredContent = stored[s_idx]
+                if cand.length == wire_len_u32 {
+                    let td_view: [u8] = tile_data.view_of()
+                    let existing: [u8] = td_view[cand.offset..cand.offset + cand.length.to_u64()]
+                    if slice_eq(existing, wire_slice) {
+                        matched = .Some(cand)
+                        break
+                    }
+                }
+                bi += 1u64
+            }
+        }
+
+        let loc: StoredContent = match matched {
+            .Some(existing_loc) => existing_loc,
+            .None => {
+                let new_off: u64 = tile_data.len()
+                tile_data.push_bytes(wire_slice)
+                let new_loc: StoredContent = StoredContent {
+                    offset: new_off,
+                    length: wire_len_u32,
+                }
+                let new_s_idx: u64 = stored.len()
+                stored.push(new_loc)
+                if buckets.get_view(fp) is .Some(bkt_existing) {
+                    let updated: Vec<u64> = Vec.with_capacity<u64>(bkt_existing.len() + 1u64)
+                    let bi: u64 = 0u64
+                    while bi < bkt_existing.len() {
+                        updated.push(bkt_existing[bi])
+                        bi += 1u64
+                    }
+                    updated.push(new_s_idx)
+                    buckets.insert(fp, move updated)
+                } else {
+                    let fresh: Vec<u64> = Vec.new<u64>()
+                    fresh.push(new_s_idx)
+                    buckets.insert(fp, move fresh)
+                }
+                new_loc
+            },
+        }
+
+        n_addressed += 1u64
+
+        // Collapse into previous entry when tile_id is consecutive and content matches.
+        let collapsed: bool = false
+        if !entries.is_empty() {
+            let last_i: u64 = entries.len() - 1u64
+            let last: DirEntry = entries[last_i]
+            if last.offset == loc.offset
+                && last.length == loc.length
+                && last.run_length < 4_294_967_295u32
+                && tid == last.tile_id + last.run_length.to_u64()
+            {
+                entries[last_i].run_length += 1u32
+                collapsed = true
+            }
+        }
+        if !collapsed {
+            entries.push(DirEntry {
+                tile_id: tid,
+                offset: loc.offset,
+                length: loc.length,
+                run_length: 1u32,
+            })
+        }
+
+        ti += 1u64
+    }
+
+    // 3. Compress metadata and build root (+ optional leaf) directories.
+    let meta_bytes: Vec<u8> = std.bytes.of_str(w.config.metadata_json)
+    let meta_comp: Vec<u8> = compress_payload(w.config.internal_compression, meta_bytes.view_of())?
+    let (root_comp, leaves_comp) = build_root_and_leaves(
+        entries.view_of(),
+        w.config.internal_compression,
+        w.config.max_root_dir_bytes,
+    )?
+
+    // 4. Compute canonical tightly-packed section offsets.
+    let root_off: u64 = HEADER_SIZE
+    let root_len: u64 = root_comp.len()
+    let meta_off: u64 = checked_add_u64(root_off, root_len)?
+    let meta_len: u64 = meta_comp.len()
+    let leaf_off: u64 = checked_add_u64(meta_off, meta_len)?
+    let leaf_len: u64 = leaves_comp.len()
+    let data_off: u64 = checked_add_u64(leaf_off, leaf_len)?
+    let data_len: u64 = tile_data.len()
+    let total_len: u64 = checked_add_u64(data_off, data_len)?
+
+    let final_min_zoom: u8 = if w.config.auto_zoom_range && n_tiles > 0u64 {
+        min_z
+    } else {
+        w.config.min_zoom
+    }
+    let final_max_zoom: u8 = if w.config.auto_zoom_range && n_tiles > 0u64 {
+        max_z
+    } else {
+        w.config.max_zoom
+    }
+
+    let hdr: Header = Header {
+        spec_version: SPEC_VERSION,
+        root_dir_offset: root_off,
+        root_dir_bytes: root_len,
+        json_metadata_offset: meta_off,
+        json_metadata_bytes: meta_len,
+        leaf_dirs_offset: leaf_off,
+        leaf_dirs_bytes: leaf_len,
+        tile_data_offset: data_off,
+        tile_data_bytes: data_len,
+        n_addressed_tiles: n_addressed,
+        n_tile_entries: entries.len(),
+        n_tile_contents: stored.len(),
+        clustered: true,
+        internal_compression: w.config.internal_compression,
+        tile_compression: w.config.tile_compression,
+        tile_type: w.config.tile_type,
+        min_zoom: final_min_zoom,
+        max_zoom: final_max_zoom,
+        min_lon_e7: w.config.min_lon_e7,
+        min_lat_e7: w.config.min_lat_e7,
+        max_lon_e7: w.config.max_lon_e7,
+        max_lat_e7: w.config.max_lat_e7,
+        center_zoom: w.config.center_zoom,
+        center_lon_e7: w.config.center_lon_e7,
+        center_lat_e7: w.config.center_lat_e7,
+    }
+    let hdr_bytes: [u8; 127] = hdr.to_bytes()?
+
+    // 5. Assemble final canonical archive bytes.
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_len)
+    out.push_bytes(hdr_bytes)
+    out.push_bytes(root_comp.view_of())
+    out.push_bytes(meta_comp.view_of())
+    out.push_bytes(leaves_comp.view_of())
+    out.push_bytes(tile_data.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}

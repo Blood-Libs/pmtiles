@@ -1,0 +1,289 @@
+/// Exact 64-bit Hilbert curve TileId bijection for Protomaps PMTiles v3.
+///
+/// Implements the Protomaps PMTiles v3 specification (`MAX_ZOOM = 26`, safe 53-bit
+/// integer range `0..=6_004_799_503_160_660`) via a zero-allocation, branchless
+/// 2-bit-per-axis (64-byte LUT) Hilbert state machine, plus extended 64-bit variants
+/// (`zxy_to_tile_id_u64`, `tile_id_to_zxy_u64`) covering zooms `0..=31` (`MAX_ZOOM_U64 = 31`,
+/// `MAX_TILE_ID_U64 = 6_148_914_691_236_517_204`) for full `pmtiles-rs` parity.
+namespace pmtiles
+
+/// Maximum valid zoom level in the official Protomaps PMTiles v3 specification (`26`).
+/// All tile IDs for `z <= 26` fit strictly within IEEE-754 53-bit safe integers.
+pub const MAX_ZOOM: u8 = 26u8
+
+/// Maximum valid TileId for `z <= MAX_ZOOM` (`TZ_VALUES[27] - 1 = 6_004_799_503_160_660`).
+pub const MAX_TILE_ID: u64 = 6_004_799_503_160_660u64
+
+/// Extended 64-bit maximum zoom level matching `pmtiles-rs` (`31`).
+pub const MAX_ZOOM_U64: u8 = 31u8
+
+/// Extended 64-bit maximum TileId for `z <= 31` (`6_148_914_691_236_517_204`).
+pub const MAX_TILE_ID_U64: u64 = 6_148_914_691_236_517_204u64
+
+/// Cumulative tile counts before each zoom level `z`: `TZ_VALUES[z] = (4^z - 1) / 3`.
+/// Entries `0..=26` match the PMTiles v3 specification `TZ_VALUES`; `27..=31` match
+/// `pmtiles-rs`'s `PYRAMID_SIZE_BY_ZOOM`.
+pub const TZ_VALUES: [u64; 32] = [
+    0u64,
+    1u64,
+    5u64,
+    21u64,
+    85u64,
+    341u64,
+    1_365u64,
+    5_461u64,
+    21_845u64,
+    87_381u64,
+    349_525u64,
+    1_398_101u64,
+    5_592_405u64,
+    22_369_621u64,
+    89_478_485u64,
+    357_913_941u64,
+    1_431_655_765u64,
+    5_726_623_061u64,
+    22_906_492_245u64,
+    91_625_968_981u64,
+    366_503_875_925u64,
+    1_466_015_503_701u64,
+    5_864_062_014_805u64,
+    23_456_248_059_221u64,
+    93_824_992_236_885u64,
+    375_299_968_947_541u64,
+    1_501_199_875_790_165u64,
+    6_004_799_503_160_661u64,
+    24_019_198_012_642_645u64,
+    96_076_792_050_570_581u64,
+    384_307_168_202_282_325u64,
+    1_537_228_672_809_129_301u64,
+]
+
+// 1-step (1 bit per axis) Hilbert orientation transition tables (for odd zoom MSB).
+priv const XY2Q1: [u8; 4] = [0u8, 1u8, 3u8, 2u8]
+priv const XY2S1: [u8; 4] = [1u8, 0u8, 2u8, 0u8]
+priv const Q2XY1: [u8; 4] = [0u8, 1u8, 3u8, 2u8]
+priv const Q2S1: [u8; 4] = [1u8, 0u8, 0u8, 2u8]
+
+// 2-step (2 bits per axis = 4 Hilbert bits) branchless state LUTs (64 bytes each = 1 cache line).
+// Packed byte layout: `(next_state << 4) | output_4bits`.
+priv const XY2H2: [u8; 64] = [
+    0u8, 51u8, 20u8, 5u8, 17u8, 18u8, 39u8, 6u8,
+    46u8, 45u8, 24u8, 9u8, 15u8, 60u8, 43u8, 10u8,
+    16u8, 1u8, 62u8, 31u8, 35u8, 2u8, 61u8, 44u8,
+    4u8, 55u8, 8u8, 59u8, 21u8, 22u8, 25u8, 26u8,
+    42u8, 41u8, 38u8, 37u8, 11u8, 56u8, 7u8, 52u8,
+    28u8, 13u8, 50u8, 19u8, 47u8, 14u8, 49u8, 32u8,
+    58u8, 27u8, 12u8, 63u8, 57u8, 40u8, 29u8, 30u8,
+    54u8, 23u8, 34u8, 33u8, 53u8, 36u8, 3u8, 48u8,
+]
+
+priv const H2XY2: [u8; 64] = [
+    0u8, 20u8, 21u8, 49u8, 18u8, 3u8, 7u8, 38u8,
+    26u8, 11u8, 15u8, 46u8, 61u8, 41u8, 40u8, 12u8,
+    16u8, 1u8, 5u8, 36u8, 8u8, 28u8, 29u8, 57u8,
+    10u8, 30u8, 31u8, 59u8, 39u8, 54u8, 50u8, 19u8,
+    47u8, 62u8, 58u8, 27u8, 55u8, 35u8, 34u8, 6u8,
+    53u8, 33u8, 32u8, 4u8, 24u8, 9u8, 13u8, 44u8,
+    63u8, 43u8, 42u8, 14u8, 45u8, 60u8, 56u8, 25u8,
+    37u8, 52u8, 48u8, 17u8, 2u8, 22u8, 23u8, 51u8,
+]
+
+/// A validated Web Mercator slippy-map tile coordinate `(z, x, y)`.
+@derive(Copy, Eq, Show)
+pub struct TileCoord {
+    pub z: u8
+    pub x: u32
+    pub y: u32
+}
+
+/// Construct a `TileCoord`, validating `z <= MAX_ZOOM` (`26`) and `x, y < 2^z`.
+@inline(always)
+pub fn TileCoord.new(z: u8, x: u32, y: u32) -> TileCoord fails { PmtilesError } {
+    if z > MAX_ZOOM {
+        fail .InvalidCoordinate { z: z, x: x, y: y }
+    }
+    let dim: u64 = 1u64 << z.to_u64()
+    if x.to_u64() >= dim || y.to_u64() >= dim {
+        fail .InvalidCoordinate { z: z, x: x, y: y }
+    }
+    TileCoord { z: z, x: x, y: y }
+}
+
+/// Construct a `TileCoord` allowing extended 64-bit zoom levels `0..=31`.
+@inline(always)
+pub fn TileCoord.new_u64(z: u8, x: u32, y: u32) -> TileCoord fails { PmtilesError } {
+    if z > MAX_ZOOM_U64 {
+        fail .InvalidCoordinate { z: z, x: x, y: y }
+    }
+    let dim: u64 = 1u64 << z.to_u64()
+    if x.to_u64() >= dim || y.to_u64() >= dim {
+        fail .InvalidCoordinate { z: z, x: x, y: y }
+    }
+    TileCoord { z: z, x: x, y: y }
+}
+
+/// Convert this `TileCoord` to its PMTiles v3 Hilbert `tile_id` (`z <= 26`).
+@inline(always)
+pub fn TileCoord.to_tile_id(c: TileCoord) -> u64 fails { PmtilesError } {
+    zxy_to_tile_id(c.z, c.x, c.y)?
+}
+
+/// Internal branchless 2-bit-per-axis Hilbert encoder for validated `z in 0..=31`.
+@inline(always)
+priv fn xy_to_hilbert_unchecked(z: u8, x: u32, y: u32) -> u64 {
+    if z == 0u8 {
+        return 0u64
+    }
+    let st: u64 = 0u64
+    let d: u64 = 0u64
+    let rem: u32 = z.to_u32()
+    if (rem & 1u32) != 0u32 {
+        rem -= 1u32
+        let i1: u64 = ((((x >> rem) & 1u32) << 1u32) | ((y >> rem) & 1u32)).to_u64()
+        d = XY2Q1[i1].to_u64()
+        st = XY2S1[i1].to_u64()
+    }
+    while rem >= 2u32 {
+        rem -= 2u32
+        let x2: u64 = ((x >> rem) & 3u32).to_u64()
+        let y2: u64 = ((y >> rem) & 3u32).to_u64()
+        let v: u64 = XY2H2[(st << 4u64) | (x2 << 2u64) | y2].to_u64()
+        d = (d << 4u64) | (v & 15u64)
+        st = v >> 4u64
+    }
+    TZ_VALUES[z.to_u64()] + d
+}
+
+/// Internal branchless 2-bit-per-axis Hilbert decoder for validated `z in 0..=31`, `d < 4^z`.
+@inline(always)
+priv fn hilbert_to_xy_unchecked(z: u8, d: u64) -> TileCoord {
+    if z == 0u8 {
+        return TileCoord { z: 0u8, x: 0u32, y: 0u32 }
+    }
+    let st: u64 = 0u64
+    let x: u32 = 0u32
+    let y: u32 = 0u32
+    let rem: u64 = z.to_u64()
+    if (rem & 1u64) != 0u64 {
+        rem -= 1u64
+        let q: u64 = (d >> (rem << 1u64)) & 3u64
+        let xy: u32 = Q2XY1[q].to_u32()
+        x = xy >> 1u32
+        y = xy & 1u32
+        st = Q2S1[q].to_u64()
+    }
+    while rem >= 2u64 {
+        rem -= 2u64
+        let q4: u64 = (d >> (rem << 1u64)) & 15u64
+        let v: u64 = H2XY2[(st << 4u64) | q4].to_u64()
+        x = (x << 2u32) | ((v >> 2u64) & 3u64).to_u32()
+        y = (y << 2u32) | (v & 3u64).to_u32()
+        st = v >> 4u64
+    }
+    TileCoord { z: z, x: x, y: y }
+}
+
+/// Binary search `TZ_VALUES` (`0..=max_z`) to locate the zoom level containing `tile_id`.
+@inline(always)
+priv fn find_zoom_for_id(tile_id: u64, max_z: u8) -> u8 {
+    let lo: u64 = 0u64
+    let hi: u64 = max_z.to_u64() + 1u64
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        if TZ_VALUES[mid] <= tile_id {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    (lo - 1u64).to_u8()
+}
+
+/// Convert `(z, x, y)` to a PMTiles v3 Hilbert `tile_id` for zooms `0..=26` (`MAX_ZOOM`).
+/// Guaranteed zero heap allocations.
+@inline(always)
+pub fn zxy_to_tile_id(z: u8, x: u32, y: u32) -> u64 fails { PmtilesError } {
+    if z > MAX_ZOOM {
+        fail .InvalidCoordinate { z: z, x: x, y: y }
+    }
+    let dim: u64 = 1u64 << z.to_u64()
+    if x.to_u64() >= dim || y.to_u64() >= dim {
+        fail .InvalidCoordinate { z: z, x: x, y: y }
+    }
+    xy_to_hilbert_unchecked(z, x, y)
+}
+
+/// Convert a PMTiles v3 Hilbert `tile_id` (`<= MAX_TILE_ID`, zooms `0..=26`) back to `TileCoord`.
+/// Guaranteed zero heap allocations.
+@inline(always)
+pub fn tile_id_to_zxy(tile_id: u64) -> TileCoord fails { PmtilesError } {
+    if tile_id > MAX_TILE_ID {
+        fail .InvalidTileId { tile_id: tile_id }
+    }
+    let z: u8 = find_zoom_for_id(tile_id, MAX_ZOOM)
+    hilbert_to_xy_unchecked(z, tile_id - TZ_VALUES[z.to_u64()])
+}
+
+/// Extended 64-bit `(z, x, y) -> tile_id` supporting zooms `0..=31` (`pmtiles-rs` parity).
+@inline(always)
+pub fn zxy_to_tile_id_u64(z: u8, x: u32, y: u32) -> u64 fails { PmtilesError } {
+    if z > MAX_ZOOM_U64 {
+        fail .InvalidCoordinate { z: z, x: x, y: y }
+    }
+    let dim: u64 = 1u64 << z.to_u64()
+    if x.to_u64() >= dim || y.to_u64() >= dim {
+        fail .InvalidCoordinate { z: z, x: x, y: y }
+    }
+    xy_to_hilbert_unchecked(z, x, y)
+}
+
+/// Extended 64-bit `tile_id -> TileCoord` supporting zooms `0..=31` (`pmtiles-rs` parity).
+@inline(always)
+pub fn tile_id_to_zxy_u64(tile_id: u64) -> TileCoord fails { PmtilesError } {
+    if tile_id > MAX_TILE_ID_U64 {
+        fail .InvalidTileId { tile_id: tile_id }
+    }
+    let z: u8 = find_zoom_for_id(tile_id, MAX_ZOOM_U64)
+    hilbert_to_xy_unchecked(z, tile_id - TZ_VALUES[z.to_u64()])
+}
+
+/// Return the zoom level `z` (`0..=26`) of `tile_id` in O(1) without decoding `(x, y)`.
+@inline(always)
+pub fn zoom_of_tile_id(tile_id: u64) -> u8 fails { PmtilesError } {
+    if tile_id > MAX_TILE_ID {
+        fail .InvalidTileId { tile_id: tile_id }
+    }
+    find_zoom_for_id(tile_id, MAX_ZOOM)
+}
+
+/// Return the parent `tile_id` at `z - 1` (`None` for root tile `0/0/0`), in O(1) with 0 allocs.
+/// Exploits the quadtree self-similarity of the PMTiles v3 Hilbert curve:
+/// `parent(TZ[z] + h) == TZ[z - 1] + (h >> 2)`.
+@inline(always)
+pub fn parent_tile_id(tile_id: u64) -> Option<u64> fails { PmtilesError } {
+    if tile_id > MAX_TILE_ID {
+        fail .InvalidTileId { tile_id: tile_id }
+    }
+    if tile_id == 0u64 {
+        return .None
+    }
+    let z: u8 = find_zoom_for_id(tile_id, MAX_ZOOM)
+    let h: u64 = tile_id - TZ_VALUES[z.to_u64()]
+    .Some(TZ_VALUES[z.to_u64() - 1u64] + (h >> 2u64))
+}
+
+/// Return the 4 Hilbert-ordered child `tile_id`s at `z + 1`, in O(1) with 0 allocs.
+/// Fails with `InvalidTileId` when `tile_id` is invalid or already at `MAX_ZOOM` (`26`).
+@inline(always)
+pub fn children_tile_ids(tile_id: u64) -> [u64; 4] fails { PmtilesError } {
+    if tile_id > MAX_TILE_ID {
+        fail .InvalidTileId { tile_id: tile_id }
+    }
+    let z: u8 = find_zoom_for_id(tile_id, MAX_ZOOM)
+    if z >= MAX_ZOOM {
+        fail .InvalidTileId { tile_id: tile_id }
+    }
+    let h: u64 = tile_id - TZ_VALUES[z.to_u64()]
+    let base: u64 = TZ_VALUES[z.to_u64() + 1u64] + (h << 2u64)
+    [base, base + 1u64, base + 2u64, base + 3u64]
+}

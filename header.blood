@@ -1,0 +1,355 @@
+/// Canonical 127-byte Protomaps PMTiles v3 Header parser, validator, and zero-alloc serializer.
+namespace pmtiles
+
+/// 7-byte PMTiles v3 ASCII magic prefix `"PMTiles"`.
+pub const MAGIC_V3: [u8; 7] = [0x50u8, 0x4Du8, 0x54u8, 0x69u8, 0x6Cu8, 0x65u8, 0x73u8]
+
+/// Decoded 127-byte PMTiles v3 archive header.
+///
+/// Geographic bounds and center coordinates are stored losslessly as E7 fixed-point
+/// signed 32-bit integers (`degrees * 10_000_000`), with `f64` degree accessors provided.
+@derive(Copy, Eq, Show)
+pub struct Header {
+    pub spec_version: u8
+    pub root_dir_offset: u64
+    pub root_dir_bytes: u64
+    pub json_metadata_offset: u64
+    pub json_metadata_bytes: u64
+    pub leaf_dirs_offset: u64
+    pub leaf_dirs_bytes: u64
+    pub tile_data_offset: u64
+    pub tile_data_bytes: u64
+    pub n_addressed_tiles: u64
+    pub n_tile_entries: u64
+    pub n_tile_contents: u64
+    pub clustered: bool
+    pub internal_compression: Compression
+    pub tile_compression: Compression
+    pub tile_type: TileType
+    pub min_zoom: u8
+    pub max_zoom: u8
+    pub min_lon_e7: i32
+    pub min_lat_e7: i32
+    pub max_lon_e7: i32
+    pub max_lat_e7: i32
+    pub center_zoom: u8
+    pub center_lon_e7: i32
+    pub center_lat_e7: i32
+}
+
+/// Construct a default valid PMTiles v3 header with world Web Mercator bounds.
+pub fn Header.default_v3(
+    tile_type: TileType,
+    tile_compression: Compression,
+    internal_compression: Compression,
+) -> Header {
+    Header {
+        spec_version: SPEC_VERSION,
+        root_dir_offset: HEADER_SIZE,
+        root_dir_bytes: 0u64,
+        json_metadata_offset: HEADER_SIZE,
+        json_metadata_bytes: 0u64,
+        leaf_dirs_offset: HEADER_SIZE,
+        leaf_dirs_bytes: 0u64,
+        tile_data_offset: HEADER_SIZE,
+        tile_data_bytes: 0u64,
+        n_addressed_tiles: 0u64,
+        n_tile_entries: 0u64,
+        n_tile_contents: 0u64,
+        clustered: true,
+        internal_compression: internal_compression,
+        tile_compression: tile_compression,
+        tile_type: tile_type,
+        min_zoom: 0u8,
+        max_zoom: 0u8,
+        min_lon_e7: MIN_LON_E7,
+        min_lat_e7: -850_511_290i32,
+        max_lon_e7: MAX_LON_E7,
+        max_lat_e7: 850_511_290i32,
+        center_zoom: 0u8,
+        center_lon_e7: 0i32,
+        center_lat_e7: 0i32,
+    }
+}
+
+@inline(always)
+priv fn check_magic_prefix(data: [u8]) fails { PmtilesError } {
+    let n: u64 = data.len()
+    let check_len: u64 = if n < 7u64 { n } else { 7u64 }
+    let i: u64 = 0u64
+    let matches_v3: bool = true
+    while i < check_len {
+        if data[i] != MAGIC_V3[i] {
+            matches_v3 = false
+            break
+        }
+        i += 1u64
+    }
+    if !matches_v3 {
+        // Distinguish legacy PMTiles v1/v2 ("PM...") from completely invalid magic.
+        if n >= 2u64 && data[0u64] == 0x50u8 && data[1u64] == 0x4Du8 {
+            let ver: u8 = if n >= 3u64 { data[2u64] } else { 0u8 }
+            fail .UnsupportedVersion { version: ver }
+        }
+        fail .InvalidMagic
+    }
+    if n < HEADER_SIZE {
+        fail .Truncated { needed: HEADER_SIZE, available: n }
+    }
+}
+
+/// Validate header invariants (version, section overflow, root offset, zoom & geographic bounds).
+pub fn Header.validate(h: Header) fails { PmtilesError } {
+    if h.spec_version != SPEC_VERSION {
+        fail .UnsupportedVersion { version: h.spec_version }
+    }
+    let _ = checked_add_u64(h.root_dir_offset, h.root_dir_bytes)?
+    let _ = checked_add_u64(h.json_metadata_offset, h.json_metadata_bytes)?
+    let _ = checked_add_u64(h.leaf_dirs_offset, h.leaf_dirs_bytes)?
+    let _ = checked_add_u64(h.tile_data_offset, h.tile_data_bytes)?
+
+    if h.root_dir_bytes > 0u64 && h.root_dir_offset < HEADER_SIZE {
+        fail .InvalidHeader
+    }
+    if h.json_metadata_bytes > 0u64 && h.json_metadata_offset < HEADER_SIZE {
+        fail .InvalidHeader
+    }
+    if h.leaf_dirs_bytes > 0u64 && h.leaf_dirs_offset < HEADER_SIZE {
+        fail .InvalidHeader
+    }
+    if h.tile_data_bytes > 0u64 && h.tile_data_offset < HEADER_SIZE {
+        fail .InvalidHeader
+    }
+    if h.min_zoom > h.max_zoom || h.max_zoom > MAX_ZOOM_U64 {
+        fail .InvalidHeader
+    }
+    if h.min_lon_e7 < MIN_LON_E7 || h.min_lon_e7 > MAX_LON_E7 {
+        fail .InvalidHeader
+    }
+    if h.max_lon_e7 < MIN_LON_E7 || h.max_lon_e7 > MAX_LON_E7 {
+        fail .InvalidHeader
+    }
+    if h.min_lat_e7 < MIN_LAT_E7 || h.min_lat_e7 > MAX_LAT_E7 {
+        fail .InvalidHeader
+    }
+    if h.max_lat_e7 < MIN_LAT_E7 || h.max_lat_e7 > MAX_LAT_E7 {
+        fail .InvalidHeader
+    }
+    if h.min_lon_e7 > h.max_lon_e7 || h.min_lat_e7 > h.max_lat_e7 {
+        fail .InvalidHeader
+    }
+    if h.center_lon_e7 < MIN_LON_E7 || h.center_lon_e7 > MAX_LON_E7 {
+        fail .InvalidHeader
+    }
+    if h.center_lat_e7 < MIN_LAT_E7 || h.center_lat_e7 > MAX_LAT_E7 {
+        fail .InvalidHeader
+    }
+}
+
+/// Validate that all four archive sections declared in `h` fit within `archive_len`.
+pub fn Header.validate_bounds(h: Header, archive_len: u64) fails { PmtilesError } {
+    if archive_len < HEADER_SIZE {
+        fail .Truncated { needed: HEADER_SIZE, available: archive_len }
+    }
+    let root_end: u64 = checked_add_u64(h.root_dir_offset, h.root_dir_bytes)?
+    if root_end > archive_len {
+        fail .OutOfBounds {
+            offset: h.root_dir_offset,
+            length: h.root_dir_bytes,
+            archive_len: archive_len,
+        }
+    }
+    let meta_end: u64 = checked_add_u64(h.json_metadata_offset, h.json_metadata_bytes)?
+    if meta_end > archive_len {
+        fail .OutOfBounds {
+            offset: h.json_metadata_offset,
+            length: h.json_metadata_bytes,
+            archive_len: archive_len,
+        }
+    }
+    let leaf_end: u64 = checked_add_u64(h.leaf_dirs_offset, h.leaf_dirs_bytes)?
+    if leaf_end > archive_len {
+        fail .OutOfBounds {
+            offset: h.leaf_dirs_offset,
+            length: h.leaf_dirs_bytes,
+            archive_len: archive_len,
+        }
+    }
+    let data_end: u64 = checked_add_u64(h.tile_data_offset, h.tile_data_bytes)?
+    if data_end > archive_len {
+        fail .OutOfBounds {
+            offset: h.tile_data_offset,
+            length: h.tile_data_bytes,
+            archive_len: archive_len,
+        }
+    }
+}
+
+/// Parse and validate a canonical 127-byte PMTiles v3 header from `data`.
+/// Guaranteed zero heap allocations.
+pub fn Header.parse(data: [u8]) -> Header fails { PmtilesError } {
+    check_magic_prefix(data)?
+
+    let spec_version: u8 = data[7u64]
+    if spec_version != SPEC_VERSION {
+        fail .UnsupportedVersion { version: spec_version }
+    }
+
+    let root_dir_offset: u64 = std.bytes.load_u64_le(data, 8u64)
+    let root_dir_bytes: u64 = std.bytes.load_u64_le(data, 16u64)
+    let json_metadata_offset: u64 = std.bytes.load_u64_le(data, 24u64)
+    let json_metadata_bytes: u64 = std.bytes.load_u64_le(data, 32u64)
+    let leaf_dirs_offset: u64 = std.bytes.load_u64_le(data, 40u64)
+    let leaf_dirs_bytes: u64 = std.bytes.load_u64_le(data, 48u64)
+    let tile_data_offset: u64 = std.bytes.load_u64_le(data, 56u64)
+    let tile_data_bytes: u64 = std.bytes.load_u64_le(data, 64u64)
+    let n_addressed_tiles: u64 = std.bytes.load_u64_le(data, 72u64)
+    let n_tile_entries: u64 = std.bytes.load_u64_le(data, 80u64)
+    let n_tile_contents: u64 = std.bytes.load_u64_le(data, 88u64)
+
+    let clustered_raw: u8 = data[96u64]
+    if clustered_raw > 1u8 {
+        fail .InvalidHeader
+    }
+    let clustered: bool = clustered_raw == 1u8
+
+    let internal_compression: Compression = Compression.from_u8(data[97u64])?
+    let tile_compression: Compression = Compression.from_u8(data[98u64])?
+    let tile_type: TileType = TileType.from_u8(data[99u64])?
+    let min_zoom: u8 = data[100u64]
+    let max_zoom: u8 = data[101u64]
+
+    let min_lon_e7: i32 = std.bytes.load_i32_le(data, 102u64)
+    let min_lat_e7: i32 = std.bytes.load_i32_le(data, 106u64)
+    let max_lon_e7: i32 = std.bytes.load_i32_le(data, 110u64)
+    let max_lat_e7: i32 = std.bytes.load_i32_le(data, 114u64)
+    let center_zoom: u8 = data[118u64]
+    let center_lon_e7: i32 = std.bytes.load_i32_le(data, 119u64)
+    let center_lat_e7: i32 = std.bytes.load_i32_le(data, 123u64)
+
+    let h: Header = Header {
+        spec_version: spec_version,
+        root_dir_offset: root_dir_offset,
+        root_dir_bytes: root_dir_bytes,
+        json_metadata_offset: json_metadata_offset,
+        json_metadata_bytes: json_metadata_bytes,
+        leaf_dirs_offset: leaf_dirs_offset,
+        leaf_dirs_bytes: leaf_dirs_bytes,
+        tile_data_offset: tile_data_offset,
+        tile_data_bytes: tile_data_bytes,
+        n_addressed_tiles: n_addressed_tiles,
+        n_tile_entries: n_tile_entries,
+        n_tile_contents: n_tile_contents,
+        clustered: clustered,
+        internal_compression: internal_compression,
+        tile_compression: tile_compression,
+        tile_type: tile_type,
+        min_zoom: min_zoom,
+        max_zoom: max_zoom,
+        min_lon_e7: min_lon_e7,
+        min_lat_e7: min_lat_e7,
+        max_lon_e7: max_lon_e7,
+        max_lat_e7: max_lat_e7,
+        center_zoom: center_zoom,
+        center_lon_e7: center_lon_e7,
+        center_lat_e7: center_lat_e7,
+    }
+    h.validate()?
+    h
+}
+
+/// Serialize `h` into the first `127` bytes of `out` with **0 heap allocations**.
+/// Returns `127u64` on success.
+pub fn write_header_into(h: Header, mut out: [u8]) -> u64 fails { PmtilesError } {
+    if out.len() < HEADER_SIZE {
+        fail .BufferTooSmall { needed: HEADER_SIZE, available: out.len() }
+    }
+    h.validate()?
+
+    out[0u64] = MAGIC_V3[0u64]
+    out[1u64] = MAGIC_V3[1u64]
+    out[2u64] = MAGIC_V3[2u64]
+    out[3u64] = MAGIC_V3[3u64]
+    out[4u64] = MAGIC_V3[4u64]
+    out[5u64] = MAGIC_V3[5u64]
+    out[6u64] = MAGIC_V3[6u64]
+    out[7u64] = h.spec_version
+
+    std.bytes.store_u64_le_slice(mut out, 8u64, h.root_dir_offset)
+    std.bytes.store_u64_le_slice(mut out, 16u64, h.root_dir_bytes)
+    std.bytes.store_u64_le_slice(mut out, 24u64, h.json_metadata_offset)
+    std.bytes.store_u64_le_slice(mut out, 32u64, h.json_metadata_bytes)
+    std.bytes.store_u64_le_slice(mut out, 40u64, h.leaf_dirs_offset)
+    std.bytes.store_u64_le_slice(mut out, 48u64, h.leaf_dirs_bytes)
+    std.bytes.store_u64_le_slice(mut out, 56u64, h.tile_data_offset)
+    std.bytes.store_u64_le_slice(mut out, 64u64, h.tile_data_bytes)
+    std.bytes.store_u64_le_slice(mut out, 72u64, h.n_addressed_tiles)
+    std.bytes.store_u64_le_slice(mut out, 80u64, h.n_tile_entries)
+    std.bytes.store_u64_le_slice(mut out, 88u64, h.n_tile_contents)
+
+    out[96u64] = if h.clustered { 1u8 } else { 0u8 }
+    out[97u64] = h.internal_compression.to_u8()
+    out[98u64] = h.tile_compression.to_u8()
+    out[99u64] = h.tile_type.to_u8()
+    out[100u64] = h.min_zoom
+    out[101u64] = h.max_zoom
+
+    std.bytes.store_u32_le_slice(mut out, 102u64, h.min_lon_e7.to_u32())
+    std.bytes.store_u32_le_slice(mut out, 106u64, h.min_lat_e7.to_u32())
+    std.bytes.store_u32_le_slice(mut out, 110u64, h.max_lon_e7.to_u32())
+    std.bytes.store_u32_le_slice(mut out, 114u64, h.max_lat_e7.to_u32())
+    out[118u64] = h.center_zoom
+    std.bytes.store_u32_le_slice(mut out, 119u64, h.center_lon_e7.to_u32())
+    std.bytes.store_u32_le_slice(mut out, 123u64, h.center_lat_e7.to_u32())
+
+    HEADER_SIZE
+}
+
+/// Method alias for `write_header_into`.
+@inline(always)
+pub fn Header.write_into(h: Header, mut out: [u8]) -> u64 fails { PmtilesError } {
+    write_header_into(h, mut out)?
+}
+
+/// Serialize `h` into a fixed stack `[u8; 127]` array with **0 heap allocations**.
+pub fn Header.to_bytes(h: Header) -> [u8; 127] fails { PmtilesError } {
+    let buf: [u8; 127] = [0u8; 127]
+    let _ = write_header_into(h, mut buf)?
+    buf
+}
+
+/// Minimum longitude in floating-point degrees.
+@inline(always)
+pub fn Header.min_lon(h: Header) -> f64 {
+    h.min_lon_e7.to_f64() / 10_000_000.0f64
+}
+
+/// Minimum latitude in floating-point degrees.
+@inline(always)
+pub fn Header.min_lat(h: Header) -> f64 {
+    h.min_lat_e7.to_f64() / 10_000_000.0f64
+}
+
+/// Maximum longitude in floating-point degrees.
+@inline(always)
+pub fn Header.max_lon(h: Header) -> f64 {
+    h.max_lon_e7.to_f64() / 10_000_000.0f64
+}
+
+/// Maximum latitude in floating-point degrees.
+@inline(always)
+pub fn Header.max_lat(h: Header) -> f64 {
+    h.max_lat_e7.to_f64() / 10_000_000.0f64
+}
+
+/// Center longitude in floating-point degrees.
+@inline(always)
+pub fn Header.center_lon(h: Header) -> f64 {
+    h.center_lon_e7.to_f64() / 10_000_000.0f64
+}
+
+/// Center latitude in floating-point degrees.
+@inline(always)
+pub fn Header.center_lat(h: Header) -> f64 {
+    h.center_lat_e7.to_f64() / 10_000_000.0f64
+}

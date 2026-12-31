@@ -1,0 +1,998 @@
+/// Comprehensive unit & integration test suite for `pmtiles` (Protomaps PMTiles v3):
+/// Hilbert curve bijection (`z = 0..=26` + `u64` extended `0..=31`), 127B header codec,
+/// LEB128 varint & columnar directory codec, upstream `leaf.pmtiles` real fixture,
+/// pure Blood GZIP/Zstd & IEEE CRC-32 with anti-zip-bomb limits, multi-level root->leaf
+/// lookup (depth 1..3, depth 4 rejection, cycle rejection), and clustered deduplicating
+/// `PmtilesWriter` round-trips.
+namespace pmtiles
+
+// ---------------------------------------------------------------------------
+// Naive Protomaps PMTiles v3 Spec Reference Hilbert Algorithm (Test Oracle)
+// ---------------------------------------------------------------------------
+
+priv fn ref_zxy_to_tile_id(z: u8, x: u32, y: u32) -> u64 {
+    if z == 0u8 {
+        return 0u64
+    }
+    let n: u64 = 1u64 << z.to_u64()
+    let tx: u64 = x.to_u64()
+    let ty: u64 = y.to_u64()
+    let d: u64 = 0u64
+    let s: u64 = n >> 1u64
+    while s > 0u64 {
+        let rx: u64 = if (tx & s) != 0u64 { 1u64 } else { 0u64 }
+        let ry: u64 = if (ty & s) != 0u64 { 1u64 } else { 0u64 }
+        d += s * s * ((3u64 * rx) ^ ry)
+        if ry == 0u64 {
+            if rx == 1u64 {
+                tx = (n - 1u64) - tx
+                ty = (n - 1u64) - ty
+            }
+            let tmp: u64 = tx
+            tx = ty
+            ty = tmp
+        }
+        s = s >> 1u64
+    }
+    TZ_VALUES[z.to_u64()] + d
+}
+
+// ---------------------------------------------------------------------------
+// 1. Hilbert Curve Tests (z = 0..=26 + u64 Extended 27..=31)
+// ---------------------------------------------------------------------------
+
+test "hilbert_official_spec_vectors_z0_to_z26" {
+    // Official Protomaps PMTiles v3 / pmtiles-rs test vectors
+    assert zxy_to_tile_id(0u8, 0u32, 0u32)? == 0u64
+    assert zxy_to_tile_id(1u8, 0u32, 0u32)? == 1u64
+    assert zxy_to_tile_id(1u8, 0u32, 1u32)? == 2u64
+    assert zxy_to_tile_id(1u8, 1u32, 1u32)? == 3u64
+    assert zxy_to_tile_id(1u8, 1u32, 0u32)? == 4u64
+    assert zxy_to_tile_id(2u8, 0u32, 0u32)? == 5u64
+    assert zxy_to_tile_id(2u8, 1u32, 3u32)? == 11u64
+    assert zxy_to_tile_id(3u8, 3u32, 0u32)? == 26u64
+    assert zxy_to_tile_id(3u8, 4u32, 6u32)? == 57u64
+    assert zxy_to_tile_id(3u8, 4u32, 7u32)? == 58u64
+    assert zxy_to_tile_id(3u8, 5u32, 7u32)? == 59u64
+    assert zxy_to_tile_id(12u8, 2174u32, 1492u32)? == ref_zxy_to_tile_id(12u8, 2174u32, 1492u32)
+    assert zxy_to_tile_id(20u8, 0u32, 0u32)? == 366_503_875_925u64
+    assert zxy_to_tile_id(21u8, 0u32, 0u32)? == 1_466_015_503_701u64
+    assert zxy_to_tile_id(22u8, 0u32, 0u32)? == 5_864_062_014_805u64
+    assert zxy_to_tile_id(23u8, 0u32, 0u32)? == 23_456_248_059_221u64
+    assert zxy_to_tile_id(24u8, 0u32, 0u32)? == 93_824_992_236_885u64
+    assert zxy_to_tile_id(25u8, 0u32, 0u32)? == 375_299_968_947_541u64
+    assert zxy_to_tile_id(26u8, 0u32, 0u32)? == 1_501_199_875_790_165u64
+
+    // Max tile at z=26: (26, 2^26 - 1, 0) == MAX_TILE_ID == TZ_VALUES[27] - 1
+    let max26: u32 = (1u32 << 26u32) - 1u32
+    assert zxy_to_tile_id(26u8, max26, 0u32)? == MAX_TILE_ID
+    let back26: TileCoord = tile_id_to_zxy(MAX_TILE_ID)?
+    assert back26 == TileCoord { z: 26u8, x: max26, y: 0u32 }
+
+    // Verify all 27 zooms z=0..=26 corners and diagonal against naive reference & inverse
+    let z: u8 = 0u8
+    while z <= MAX_ZOOM {
+        let m: u32 = ((1u64 << z.to_u64()) - 1u64).to_u32()
+        let xs: [u32; 5] = [0u32, m, 0u32, m, m >> 1u32]
+        let ys: [u32; 5] = [0u32, 0u32, m, m, m >> 2u32]
+        let k: u64 = 0u64
+        while k < 5u64 {
+            let x: u32 = xs[k]
+            let y: u32 = ys[k]
+            let id: u64 = zxy_to_tile_id(z, x, y)?
+            assert id == ref_zxy_to_tile_id(z, x, y)
+            let c: TileCoord = tile_id_to_zxy(id)?
+            assert c.z == z && c.x == x && c.y == y
+            assert zoom_of_tile_id(id)? == z
+            k += 1u64
+        }
+        z += 1u8
+    }
+}
+
+test "hilbert_extended_u64_vectors_z27_to_z31" {
+    assert zxy_to_tile_id_u64(27u8, 0u32, 0u32)? == 6_004_799_503_160_661u64
+    assert zxy_to_tile_id_u64(28u8, 0u32, 0u32)? == 24_019_198_012_642_645u64
+    assert zxy_to_tile_id_u64(31u8, 0u32, 0u32)? == 1_537_228_672_809_129_301u64
+    let max31: u32 = 2_147_483_647u32
+    assert zxy_to_tile_id_u64(31u8, max31, max31)? == 4_611_686_018_427_387_903u64
+    assert zxy_to_tile_id_u64(31u8, 0u32, max31)? == 3_074_457_345_618_258_602u64
+    assert zxy_to_tile_id_u64(31u8, max31, 0u32)? == MAX_TILE_ID_U64
+
+    let c31: TileCoord = tile_id_to_zxy_u64(MAX_TILE_ID_U64)?
+    assert c31 == TileCoord { z: 31u8, x: max31, y: 0u32 }
+}
+
+test "hilbert_exhaustive_bijection_z0_to_z6" {
+    // Exhaustively test every single tile ID from 0..5461 (all of z=0..=6)
+    let id: u64 = 0u64
+    while id < 5_461u64 {
+        let c: TileCoord = tile_id_to_zxy(id)?
+        let rt: u64 = zxy_to_tile_id(c.z, c.x, c.y)?
+        assert rt == id
+        assert ref_zxy_to_tile_id(c.z, c.x, c.y) == id
+        id += 1u64
+    }
+}
+
+test "hilbert_parent_and_children_quadtree" {
+    assert parent_tile_id(0u64)? == .None
+    let c0: [u64; 4] = children_tile_ids(0u64)?
+    assert c0[0u64] == 1u64
+    assert c0[1u64] == 2u64
+    assert c0[2u64] == 3u64
+    assert c0[3u64] == 4u64
+
+    // Check every tile at z=0..=4 against coordinate-based parent/children
+    let id: u64 = 0u64
+    while id < 341u64 {
+        let coord: TileCoord = tile_id_to_zxy(id)?
+        if coord.z > 0u8 {
+            let expected_parent: u64 = zxy_to_tile_id(coord.z - 1u8, coord.x >> 1u32, coord.y >> 1u32)?
+            assert parent_tile_id(id)? == .Some(expected_parent)
+        }
+        let kids: [u64; 4] = children_tile_ids(id)?
+        let ki: u64 = 0u64
+        while ki < 4u64 {
+            assert parent_tile_id(kids[ki])? == .Some(id)
+            let kc: TileCoord = tile_id_to_zxy(kids[ki])?
+            assert kc.z == coord.z + 1u8
+            assert (kc.x >> 1u32) == coord.x
+            assert (kc.y >> 1u32) == coord.y
+            ki += 1u64
+        }
+        id += 1u64
+    }
+
+    // High zoom z=25 -> z=26 parent/children round-trip
+    let id25: u64 = zxy_to_tile_id(25u8, 12_345_678u32, 9_876_543u32)?
+    let kids26: [u64; 4] = children_tile_ids(id25)?
+    assert parent_tile_id(kids26[2u64])? == .Some(id25)
+
+    // z=26 has no children under spec MAX_ZOOM=26
+    assert (try children_tile_ids(MAX_TILE_ID)) is .Err(PmtilesError.InvalidTileId { .. })
+}
+
+test "hilbert_rejects_invalid_coordinates_and_ids" {
+    assert (try zxy_to_tile_id(27u8, 0u32, 0u32)) is .Err(PmtilesError.InvalidCoordinate { z: 27u8, .. })
+    assert (try zxy_to_tile_id(2u8, 4u32, 0u32)) is .Err(PmtilesError.InvalidCoordinate { z: 2u8, x: 4u32, y: 0u32 })
+    assert (try zxy_to_tile_id(2u8, 0u32, 4u32)) is .Err(PmtilesError.InvalidCoordinate { z: 2u8, x: 0u32, y: 4u32 })
+    assert (try tile_id_to_zxy(MAX_TILE_ID + 1u64)) is .Err(PmtilesError.InvalidTileId { .. })
+    assert (try tile_id_to_zxy_u64(MAX_TILE_ID_U64 + 1u64)) is .Err(PmtilesError.InvalidTileId { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 2. 127-Byte Header Tests
+// ---------------------------------------------------------------------------
+
+test "header_127b_roundtrip_and_enum_mappings" {
+    let h: Header = Header {
+        spec_version: 3u8,
+        root_dir_offset: 127u64,
+        root_dir_bytes: 403u64,
+        json_metadata_offset: 530u64,
+        json_metadata_bytes: 266u64,
+        leaf_dirs_offset: 796u64,
+        leaf_dirs_bytes: 1024u64,
+        tile_data_offset: 1820u64,
+        tile_data_bytes: 3_938_905u64,
+        n_addressed_tiles: 108u64,
+        n_tile_entries: 108u64,
+        n_tile_contents: 106u64,
+        clustered: true,
+        internal_compression: .Gzip,
+        tile_compression: .Gzip,
+        tile_type: .Mvt,
+        min_zoom: 0u8,
+        max_zoom: 14u8,
+        min_lon_e7: 111_540_260i32,
+        min_lat_e7: 437_270_125i32,
+        max_lon_e7: 113_289_395i32,
+        max_lat_e7: 438_325_455i32,
+        center_zoom: 10u8,
+        center_lon_e7: 112_414_827i32,
+        center_lat_e7: 437_797_790i32,
+    }
+
+    let raw: [u8; 127] = [0u8; 127]
+    let written: u64 = write_header_into(h, mut raw)?
+    assert written == 127u64
+    let parsed: Header = Header.parse(raw)?
+    assert parsed == h
+    assert parsed.min_lon() > 11.15f64 && parsed.min_lon() < 11.16f64
+    assert parsed.center_lat() > 43.77f64 && parsed.center_lat() < 43.78f64
+
+    // Re-serialize and verify exact byte-for-byte equality
+    let raw2: [u8; 127] = parsed.to_bytes()?
+    assert slice_eq(raw, raw2)
+
+    // Compression & TileType mappings
+    assert Compression.None.content_encoding() == .None
+    assert Compression.Gzip.content_encoding() == .Some("gzip")
+    assert Compression.Brotli.content_encoding() == .Some("br")
+    assert Compression.Zstd.content_encoding() == .Some("zstd")
+    assert TileType.Mvt.content_type() == "application/vnd.mapbox-vector-tile"
+    assert TileType.Png.content_type() == "image/png"
+    assert TileType.Jpeg.content_type() == "image/jpeg"
+    assert TileType.Webp.content_type() == "image/webp"
+    assert TileType.Avif.content_type() == "image/avif"
+    assert TileType.Mlt.content_type() == "application/vnd.maplibre-vector-tile"
+    assert TileType.Unknown.content_type() == "application/octet-stream"
+}
+
+test "header_validation_rejects_malformed_inputs" {
+    let valid: [u8; 127] = Header.default_v3(.Mvt, .None, .None).to_bytes()?
+
+    // Truncated inputs
+    assert (try Header.parse([])) is .Err(PmtilesError.Truncated { .. })
+    assert (try Header.parse(valid[0u64..126u64])) is .Err(PmtilesError.Truncated { .. })
+
+    // Legacy v2 magic
+    let v2: [u8; 4] = [0x50u8, 0x4Du8, 0x02u8, 0x00u8]
+    assert (try Header.parse(v2)) is .Err(PmtilesError.UnsupportedVersion { version: 2u8 })
+
+    // Bad magic
+    let bad_magic: [u8; 6] = [0x47u8, 0x49u8, 0x46u8, 0x38u8, 0x39u8, 0x61u8]
+    assert (try Header.parse(bad_magic)) is .Err(PmtilesError.InvalidMagic)
+
+    // Wrong spec version
+    let bad_ver: [u8; 127] = valid
+    bad_ver[7u64] = 4u8
+    assert (try Header.parse(bad_ver)) is .Err(PmtilesError.UnsupportedVersion { version: 4u8 })
+
+    // Invalid clustered byte (> 1)
+    let bad_clust: [u8; 127] = valid
+    bad_clust[96u64] = 2u8
+    assert (try Header.parse(bad_clust)) is .Err(PmtilesError.InvalidHeader)
+
+    // Invalid compression (5)
+    let bad_comp: [u8; 127] = valid
+    bad_comp[97u64] = 5u8
+    assert (try Header.parse(bad_comp)) is .Err(PmtilesError.InvalidCompression { raw: 5u8 })
+
+    // Invalid tile type (7)
+    let bad_tt: [u8; 127] = valid
+    bad_tt[99u64] = 7u8
+    assert (try Header.parse(bad_tt)) is .Err(PmtilesError.InvalidTileType { raw: 7u8 })
+
+    // min_zoom > max_zoom
+    let bad_z: [u8; 127] = valid
+    bad_z[100u64] = 10u8
+    bad_z[101u64] = 5u8
+    assert (try Header.parse(bad_z)) is .Err(PmtilesError.InvalidHeader)
+
+    // Section u64 overflow
+    let bad_ovf: [u8; 127] = valid
+    std.bytes.store_u64_le_slice(mut bad_ovf, 56u64, std.u64.MAX)
+    std.bytes.store_u64_le_slice(mut bad_ovf, 64u64, 10u64)
+    assert (try Header.parse(bad_ovf)) is .Err(PmtilesError.IntegerOverflow)
+
+    // BufferTooSmall in write_header_into
+    let small: [u8; 64] = [0u8; 64]
+    assert (try write_header_into(Header.default_v3(.Mvt, .None, .None), mut small))
+        is .Err(PmtilesError.BufferTooSmall { needed: 127u64, available: 64u64 })
+}
+
+// ---------------------------------------------------------------------------
+// 3. LEB128 Varint & Columnar Directory Codec Tests
+// ---------------------------------------------------------------------------
+
+test "varint_edge_cases_and_overflow" {
+    let vals: [u64; 9] = [
+        0u64,
+        1u64,
+        127u64,
+        128u64,
+        16_383u64,
+        16_384u64,
+        4_294_967_295u64,
+        MAX_TILE_ID,
+        std.u64.MAX,
+    ]
+    let buf: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let v: u64 = vals[i]
+        let end: u64 = write_varint_into(v, mut buf, 0u64)?
+        assert end == varint_len(v)
+        let (got, next_p) = read_varint(buf[0u64..end], 0u64)?
+        assert got == v && next_p == end
+        i += 1u64
+    }
+
+    // 10-byte overflow (10th byte == 0x02)
+    let ovf10: [u8; 10] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x02u8]
+    assert (try read_varint(ovf10, 0u64)) is .Err(PmtilesError.VarintOverflow)
+
+    // Truncated multi-byte varint
+    let trunc: [u8; 2] = [0x80u8, 0x80u8]
+    assert (try read_varint(trunc, 0u64)) is .Err(PmtilesError.Truncated { .. })
+}
+
+test "directory_columnar_run_length_contiguous_and_binary_search" {
+    let entries: Vec<DirEntry> = Vec.new<DirEntry>()
+    // Contiguous offsets: [0..100], [100..250], non-contiguous [500..520], contiguous [520..580]
+    entries.push(DirEntry { tile_id: 10u64, offset: 0u64, length: 100u32, run_length: 1u32 })
+    entries.push(DirEntry { tile_id: 11u64, offset: 100u64, length: 150u32, run_length: 4u32 })
+    entries.push(DirEntry { tile_id: 20u64, offset: 500u64, length: 20u32, run_length: 1u32 })
+    entries.push(DirEntry { tile_id: 25u64, offset: 520u64, length: 60u32, run_length: 2u32 })
+
+    let wire: Vec<u8> = serialize_directory(entries.view_of())?
+    assert wire.len() == serialized_directory_size(entries.view_of())?
+    // Verify contiguous offset optimization: last byte of offsets column must be 0x00!
+    assert wire[wire.len() - 1u64] == 0u8
+
+    // Decode via Directory.decode, decode_directory_into, and DirEntryIter
+    let dir: Directory = Directory.decode(wire.view_of())?
+    assert dir.len() == 4u64
+    let stack_buf: [DirEntry; 8] = [DirEntry.empty(); 8]
+    let cnt: u64 = decode_directory_into(wire.view_of(), mut stack_buf)?
+    assert cnt == 4u64
+
+    let it: DirEntryIter = DirEntryIter.new(wire.view_of())?
+    assert it.len() == 4u64
+    let idx: u64 = 0u64
+    loop {
+        let .Some(e) = it.next()? else { break }
+        assert e == entries[idx]
+        assert dir.entries[idx] == e
+        assert stack_buf[idx] == e
+        idx += 1u64
+    }
+    assert idx == 4u64
+
+    // Binary search & zero-alloc raw lookup parity across hits, run interiors, and misses
+    let probes: [u64; 11] = [0u64, 9u64, 10u64, 11u64, 12u64, 14u64, 15u64, 20u64, 21u64, 25u64, 26u64]
+    let pi: u64 = 0u64
+    while pi < 11u64 {
+        let q: u64 = probes[pi]
+        let r1: Option<DirEntry> = dir.find_tile(q)
+        let r2: Option<DirEntry> = find_tile_in_entries(stack_buf[0u64..cnt], q)
+        let r3: Option<DirEntry> = find_tile_in_raw_dir(wire.view_of(), q)?
+        assert r1 == r2
+        assert r1 == r3
+        pi += 1u64
+    }
+
+    assert dir.find_tile(9u64) == .None
+    assert dir.find_tile(10u64) == .Some(entries[0u64])
+    assert dir.find_tile(13u64) == .Some(entries[1u64])
+    assert dir.find_tile(14u64) == .Some(entries[1u64])
+    assert dir.find_tile(15u64) == .None
+    assert dir.find_tile(26u64) == .Some(entries[3u64])
+    assert dir.find_tile(27u64) == .None
+
+    // Leaf pointer entry (run_length == 0) matches any tile_id >= entry.tile_id
+    let leaf_dir_entries: [DirEntry; 2] = [
+        DirEntry { tile_id: 100u64, offset: 0u64, length: 50u32, run_length: 0u32 },
+        DirEntry { tile_id: 500u64, offset: 50u64, length: 60u32, run_length: 0u32 },
+    ]
+    let lwire: Vec<u8> = serialize_directory(leaf_dir_entries)?
+    let ldir: Directory = Directory.decode(lwire.view_of())?
+    assert ldir.find_tile(99u64) == .None
+    assert ldir.find_tile(100u64) == .Some(leaf_dir_entries[0u64])
+    assert ldir.find_tile(499u64) == .Some(leaf_dir_entries[0u64])
+    assert ldir.find_tile(500u64) == .Some(leaf_dir_entries[1u64])
+    assert ldir.find_tile(9999u64) == .Some(leaf_dir_entries[1u64])
+    assert find_tile_in_raw_dir(lwire.view_of(), 499u64)? == .Some(leaf_dir_entries[0u64])
+}
+
+priv fn assert_malformed_dir(raw: [u8]) {
+    assert (try Directory.decode(raw)).is_err()
+}
+
+test "directory_rejects_upstream_malformed_vectors" {
+    // Ported from stadiamaps/pmtiles-rs directory::tests::malformed_directory
+    assert_malformed_dir([0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x20u8])
+    assert_malformed_dir([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])
+    assert_malformed_dir([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x02u8])
+    assert_malformed_dir([1u8, 0u8, 1u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x20u8, 1u8])
+    assert_malformed_dir([1u8, 0u8, 1u8, 0u8, 1u8])
+    assert_malformed_dir([2u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x01u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8])
+    assert_malformed_dir([2u8, 0u8, 1u8, 1u8, 1u8, 2u8, 1u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x01u8, 0u8])
+    // Entry 0 with offset == 0 (invalid: no previous entry!)
+    assert_malformed_dir([1u8, 0u8, 1u8, 1u8, 0u8])
+
+    // Unsorted entries rejected by serialize_directory
+    let unsorted: [DirEntry; 2] = [
+        DirEntry { tile_id: 10u64, offset: 0u64, length: 5u32, run_length: 1u32 },
+        DirEntry { tile_id: 5u64, offset: 5u64, length: 5u32, run_length: 1u32 },
+    ]
+    assert (try serialize_directory(unsorted)) is .Err(PmtilesError.UnsortedEntries)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Real Upstream `leaf.pmtiles` Fixture (265B Gzip Root + Meta + Leaf + Tiles)
+// ---------------------------------------------------------------------------
+
+test "upstream_leaf_pmtiles_real_265b_archive" {
+    // Exact 265 bytes of stadiamaps/pmtiles-rs fixtures/leaf.pmtiles
+    let leaf_archive: [u8; 265] = [
+        0x50u8, 0x4Du8, 0x54u8, 0x69u8, 0x6Cu8, 0x65u8, 0x73u8, 0x03u8,
+        0x7Fu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x19u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x98u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x51u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xE9u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x1Bu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x04u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x02u8, 0x01u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x2Eu8,
+        0xB6u8, 0x94u8, 0x00u8, 0x17u8, 0x5Bu8, 0xCAu8, 0x00u8, 0xD2u8,
+        0x49u8, 0x6Bu8, 0x00u8, 0xE9u8, 0xA4u8, 0x35u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x1Fu8,
+        0x8Bu8, 0x08u8, 0x00u8, 0x2Bu8, 0x54u8, 0xC1u8, 0x65u8, 0x02u8,
+        0xFFu8, 0x63u8, 0x64u8, 0x60u8, 0x90u8, 0x66u8, 0x04u8, 0x00u8,
+        0xA1u8, 0x25u8, 0x73u8, 0x25u8, 0x05u8, 0x00u8, 0x00u8, 0x00u8,
+        0x1Fu8, 0x8Bu8, 0x08u8, 0x00u8, 0x2Bu8, 0x54u8, 0xC1u8, 0x65u8,
+        0x02u8, 0xFFu8, 0xABu8, 0x56u8, 0x4Au8, 0x49u8, 0x2Du8, 0x4Eu8,
+        0x2Eu8, 0xCAu8, 0x2Cu8, 0x28u8, 0xC9u8, 0xCCu8, 0xCFu8, 0x53u8,
+        0xB2u8, 0x52u8, 0x50u8, 0x0Au8, 0xCEu8, 0xCCu8, 0x2Du8, 0xC8u8,
+        0x49u8, 0x55u8, 0x48u8, 0xADu8, 0x48u8, 0x04u8, 0xD3u8, 0xE5u8,
+        0x19u8, 0x99u8, 0xC9u8, 0x19u8, 0x0Au8, 0xC9u8, 0xF9u8, 0x79u8,
+        0x25u8, 0x89u8, 0x99u8, 0x79u8, 0xC5u8, 0x0Au8, 0x89u8, 0x0Au8,
+        0x39u8, 0xA9u8, 0x89u8, 0x69u8, 0x0Au8, 0x29u8, 0x99u8, 0x45u8,
+        0xA9u8, 0xC9u8, 0x25u8, 0xF9u8, 0x45u8, 0x95u8, 0x4Au8, 0xB5u8,
+        0x00u8, 0xE6u8, 0x8Bu8, 0xB2u8, 0x2Eu8, 0x41u8, 0x00u8, 0x00u8,
+        0x00u8, 0x1Fu8, 0x8Bu8, 0x08u8, 0x00u8, 0x2Bu8, 0x54u8, 0xC1u8,
+        0x65u8, 0x02u8, 0xFFu8, 0x63u8, 0x65u8, 0x60u8, 0x44u8, 0x05u8,
+        0x0Cu8, 0x40u8, 0x00u8, 0x00u8, 0x33u8, 0xD0u8, 0x48u8, 0x1Au8,
+        0x15u8, 0x00u8, 0x00u8, 0x00u8, 0x30u8, 0x31u8, 0x32u8, 0x33u8,
+        0x34u8,
+    ]
+
+    let ar: PmtilesArchive = PmtilesArchive.open(leaf_archive)?
+    assert ar.header.spec_version == 3u8
+    assert ar.header.internal_compression == .Gzip
+    assert ar.header.tile_compression == .None
+    assert ar.header.n_addressed_tiles == 5u64
+    assert ar.header.leaf_dirs_bytes == 27u64
+    assert ar.root_dir.len() == 1u64
+    assert ar.root_dir.entries[0u64].is_leaf()
+
+    let meta: str = ar.get_metadata_json()?
+    assert meta == "{\"description\": \"Simple example which contains a leaf directory\"}"
+
+    // Tiles 0..5 stored through leaf directory -> ASCII '0'..'4'
+    let t0: Vec<u8> = ar.get_tile(0u8, 0u32, 0u32)? ?? fail PmtilesError.InvalidEntry
+    let t1: Vec<u8> = ar.get_tile(1u8, 0u32, 0u32)? ?? fail PmtilesError.InvalidEntry
+    let t2: Vec<u8> = ar.get_tile(1u8, 0u32, 1u32)? ?? fail PmtilesError.InvalidEntry
+    let t3: Vec<u8> = ar.get_tile(1u8, 1u32, 1u32)? ?? fail PmtilesError.InvalidEntry
+    let t4: Vec<u8> = ar.get_tile(1u8, 1u32, 0u32)? ?? fail PmtilesError.InvalidEntry
+    assert t0.len() == 1u64 && t0[0u64] == 0x30u8
+    assert t1.len() == 1u64 && t1[0u64] == 0x31u8
+    assert t2.len() == 1u64 && t2[0u64] == 0x32u8
+    assert t3.len() == 1u64 && t3[0u64] == 0x33u8
+    assert t4.len() == 1u64 && t4[0u64] == 0x34u8
+    assert ar.get_tile(2u8, 0u32, 0u32)?.is_none()
+
+    let all: Vec<DirEntry> = ar.collect_all_tiles()?
+    assert all.len() == 5u64
+    assert all[0u64].tile_id == 0u64 && all[4u64].tile_id == 4u64
+
+    // PmtilesZeroAllocView must refuse Gzip internal compression cleanly
+    assert (try PmtilesZeroAllocView.parse(leaf_archive))
+        is .Err(PmtilesError.UnsupportedCompression { compression: .Gzip })
+}
+
+// ---------------------------------------------------------------------------
+// 5. Compression, IEEE CRC-32 & Anti-Zip-Bomb Limits
+// ---------------------------------------------------------------------------
+
+test "compress_gzip_zstd_crc32_and_anti_zip_bomb" {
+    // IEEE 802.3 CRC-32 standard check vector ("123456789" -> 0xCBF43926)
+    let check_vec: Vec<u8> = std.bytes.of_str("123456789")
+    assert crc32_ieee(check_vec.view_of()) == 0xCBF4_3926u32
+
+    // Gzip & Zstd round-trip
+    let sample: Vec<u8> = std.bytes.of_str("Protomaps PMTiles v3 pure Blood gzip & zstd payload test! Protomaps PMTiles v3!")
+    let gz: Vec<u8> = gzip_compress(sample.view_of())
+    assert gz.len() >= 18u64 && gz[0u64] == 0x1Fu8 && gz[1u64] == 0x8Bu8
+    let gz_dec: Vec<u8> = gzip_decompress(gz.view_of(), 4096u64)?
+    assert slice_eq(gz_dec.view_of(), sample.view_of())
+
+    let zs: Vec<u8> = zstd_compress(sample.view_of())
+    let zs_dec: Vec<u8> = zstd_decompress(zs.view_of(), 4096u64)?
+    assert slice_eq(zs_dec.view_of(), sample.view_of())
+
+    // Corrupt CRC-32 in gzip trailer must fail InvalidCompressedData
+    let gz_corrupt: Vec<u8> = gz.clone()
+    let clen: u64 = gz_corrupt.len()
+    gz_corrupt[clen - 5u64] = gz_corrupt[clen - 5u64] ^ 0xFFu8
+    assert (try gzip_decompress(gz_corrupt.view_of(), 4096u64)) is .Err(PmtilesError.InvalidCompressedData)
+
+    // Anti-zip-bomb: 32 KiB of zeros compresses to ~60 bytes; limit 1024 B must reject!
+    let bomb_plain: Vec<u8> = Vec.filled<u8>(32_768u64, 0u8)
+    let bomb_gz: Vec<u8> = gzip_compress(bomb_plain.view_of())
+    assert bomb_gz.len() < 256u64
+    assert (try gzip_decompress(bomb_gz.view_of(), 1024u64))
+        is .Err(PmtilesError.DecompressionLimitExceeded { limit: 1024u64 })
+
+    // Same anti-zip-bomb check via PmtilesArchive.open_with_limit on a compressed tile
+    let cfg: PmtilesWriterConfig = PmtilesWriterConfig.new(.Mvt)
+    cfg.internal_compression = .Gzip
+    cfg.tile_compression = .Gzip
+    let w: PmtilesWriter = PmtilesWriter.new(cfg)
+    w.add_tile(0u8, 0u32, 0u32, bomb_plain.view_of())?
+    let archive_bytes: Vec<u8> = w.finish()?
+
+    let limited: PmtilesArchive = PmtilesArchive.open_with_limit(archive_bytes.view_of(), 1024u64)?
+    assert (try limited.get_tile_decompressed(0u8, 0u32, 0u32))
+        is .Err(PmtilesError.DecompressionLimitExceeded { limit: 1024u64 })
+}
+
+// ---------------------------------------------------------------------------
+// 6. PmtilesWriter Round-Trips: Clustering, Dedup, Run Collapse & Leaf Splits
+// ---------------------------------------------------------------------------
+
+test "writer_clustered_dedup_run_collapse_and_gzip_roundtrip" {
+    let cfg: PmtilesWriterConfig = PmtilesWriterConfig.new(.Mvt)
+    cfg.internal_compression = .Gzip
+    cfg.tile_compression = .Gzip
+    cfg.metadata_json = "{\"name\":\"Blood PMTiles\",\"vector_layers\":[{\"id\":\"roads\"}]}"
+    cfg.min_lon_e7 = -740_000_000i32
+    cfg.min_lat_e7 = -240_000_000i32
+    cfg.max_lon_e7 = -460_000_000i32
+    cfg.max_lat_e7 = -100_000_000i32
+    cfg.center_zoom = 5u8
+    cfg.center_lon_e7 = -466_333_080i32
+    cfg.center_lat_e7 = -235_505_200i32
+
+    let ocean: Vec<u8> = std.bytes.of_str("OCEAN_TILE_PAYLOAD_REPEATED")
+    let city: Vec<u8> = std.bytes.of_str("CITY_TILE_PAYLOAD_UNIQUE_01")
+    let park: Vec<u8> = std.bytes.of_str("PARK_TILE_PAYLOAD_UNIQUE_02")
+
+    // Intentionally insert out of Hilbert order to verify clustering sort + run collapsing!
+    let w: PmtilesWriter = PmtilesWriter.new(cfg)
+    w.add_tile_by_id(10u64, ocean.view_of())? // non-consecutive duplicate of ocean
+    w.add_tile_by_id(3u64, ocean.view_of())?  // consecutive run with 1, 2, 3
+    w.add_tile_by_id(5u64, city.view_of())?
+    w.add_tile_by_id(1u64, ocean.view_of())?
+    w.add_tile_by_id(2u64, ocean.view_of())?
+    w.add_tile_by_id(0u64, park.view_of())?
+    w.add_tile_by_id(99u64, [])?              // empty tile must be ignored per spec
+
+    assert w.tile_count() == 6u64
+    let raw: Vec<u8> = w.finish()?
+
+    let ar: PmtilesArchive = PmtilesArchive.open(raw.view_of())?
+    assert ar.header.clustered
+    assert ar.header.n_addressed_tiles == 6u64
+    // Entries: id=0 (park), id=1..=3 (ocean, run_length=3), id=5 (city), id=10 (ocean, dedup!) => 4 entries
+    assert ar.header.n_tile_entries == 4u64
+    // Unique stored contents: park, ocean, city => 3 contents
+    assert ar.header.n_tile_contents == 3u64
+    assert ar.header.min_zoom == 0u8
+    assert ar.header.max_zoom == 2u8
+    assert ar.get_metadata_json()? == "{\"name\":\"Blood PMTiles\",\"vector_layers\":[{\"id\":\"roads\"}]}"
+
+    // Verify all 6 tiles decompress to exact original payloads
+    let d0: Vec<u8> = ar.get_tile_decompressed_by_id(0u64)? ?? fail PmtilesError.InvalidEntry
+    let d1: Vec<u8> = ar.get_tile_decompressed_by_id(1u64)? ?? fail PmtilesError.InvalidEntry
+    let d2: Vec<u8> = ar.get_tile_decompressed_by_id(2u64)? ?? fail PmtilesError.InvalidEntry
+    let d3: Vec<u8> = ar.get_tile_decompressed_by_id(3u64)? ?? fail PmtilesError.InvalidEntry
+    let d5: Vec<u8> = ar.get_tile_decompressed_by_id(5u64)? ?? fail PmtilesError.InvalidEntry
+    let d10: Vec<u8> = ar.get_tile_decompressed_by_id(10u64)? ?? fail PmtilesError.InvalidEntry
+    assert slice_eq(d0.view_of(), park.view_of())
+    assert slice_eq(d1.view_of(), ocean.view_of())
+    assert slice_eq(d2.view_of(), ocean.view_of())
+    assert slice_eq(d3.view_of(), ocean.view_of())
+    assert slice_eq(d5.view_of(), city.view_of())
+    assert slice_eq(d10.view_of(), ocean.view_of())
+    assert ar.get_tile_decompressed_by_id(4u64)?.is_none()
+    assert ar.get_tile_decompressed_by_id(99u64)?.is_none()
+}
+
+test "writer_rejects_duplicate_tile_id" {
+    let w: PmtilesWriter = PmtilesWriter.new(PmtilesWriterConfig.new(.Png))
+    w.add_tile(2u8, 1u32, 3u32, [1u8, 2u8, 3u8])?
+    w.add_tile(2u8, 1u32, 3u32, [4u8, 5u8, 6u8])?
+    assert (try w.finish()) is .Err(PmtilesError.DuplicateTileId { tile_id: 11u64 })
+}
+
+test "writer_forced_two_level_root_and_leaf_dirs_none_and_gzip" {
+    // Test both Compression.None (verifying PmtilesZeroAllocView too) and Compression.Gzip
+    let modes: [Compression; 2] = [.None, .Gzip]
+    let mi: u64 = 0u64
+    while mi < 2u64 {
+        let comp: Compression = modes[mi]
+        let cfg: PmtilesWriterConfig = PmtilesWriterConfig.new(.Mvt)
+        cfg.internal_compression = comp
+        cfg.tile_compression = .None
+        cfg.max_root_dir_bytes = 80u64 // Force root -> leaf splitting even under Gzip!
+        cfg.metadata_json = "{\"split\":\"two_level\"}"
+
+        let w: PmtilesWriter = PmtilesWriter.new(cfg)
+        let tids: Vec<u64> = Vec.with_capacity<u64>(160u64)
+        let cur_tid: u64 = 0u64
+        let i: u64 = 0u64
+        while i < 160u64 {
+            let gap: u64 = 3u64 + ((i * 197u64 + 31u64) % 997u64)
+            cur_tid += gap
+            tids.push(cur_tid)
+            let b: [u8; 4] = [
+                (i & 0xFFu64).to_u8(),
+                ((i * 7u64) & 0xFFu64).to_u8(),
+                0xA5u8,
+                0x5Au8,
+            ]
+            w.add_tile_by_id(cur_tid, b)?
+            // Also insert adjacent identical tile every 10th item to exercise run_length=2 in leaves
+            if i % 10u64 == 0u64 {
+                w.add_tile_by_id(cur_tid + 1u64, b)?
+            }
+            i += 1u64
+        }
+
+        let archive_bytes: Vec<u8> = w.finish()?
+        let ar: PmtilesArchive = PmtilesArchive.open(archive_bytes.view_of())?
+        assert ar.header.root_dir_bytes <= 80u64
+        assert ar.header.leaf_dirs_bytes > 0u64
+        assert ar.root_dir.len() >= 2u64
+        assert ar.root_dir.entries[0u64].is_leaf()
+        assert ar.header.n_addressed_tiles == 176u64
+        assert ar.header.n_tile_entries == 160u64
+
+        // Verify every single tile + run + missing gap via PmtilesArchive
+        let k: u64 = 0u64
+        while k < 160u64 {
+            let tid: u64 = tids[k]
+            let sl: [u8] = ar.get_tile_slice_by_id(tid)? ?? fail PmtilesError.InvalidEntry
+            assert sl.len() == 4u64 && sl[0u64] == (k & 0xFFu64).to_u8()
+            if k % 10u64 == 0u64 {
+                let sl2: [u8] = ar.get_tile_slice_by_id(tid + 1u64)? ?? fail PmtilesError.InvalidEntry
+                assert slice_eq(sl, sl2)
+            } else {
+                assert ar.get_tile_slice_by_id(tid + 1u64)?.is_none()
+            }
+            assert ar.get_tile_slice_by_id(tid + 2u64)?.is_none()
+            k += 1u64
+        }
+
+        // Verify iter_all_tiles yields all 160 entries in strictly increasing Hilbert order
+        let all: Vec<DirEntry> = ar.collect_all_tiles()?
+        assert all.len() == 160u64
+        let ai: u64 = 1u64
+        while ai < all.len() {
+            assert all[ai].tile_id > all[ai - 1u64].tile_id
+            ai += 1u64
+        }
+
+        // For Compression.None, verify PmtilesZeroAllocView matches every lookup
+        if comp == .None {
+            let view: PmtilesZeroAllocView = PmtilesZeroAllocView.parse(archive_bytes.view_of())?
+            let j: u64 = 0u64
+            while j < 160u64 {
+                let tid: u64 = tids[j]
+                let vsl: [u8] = view.get_tile_by_id(tid)? ?? fail PmtilesError.InvalidEntry
+                assert vsl.len() == 4u64 && vsl[0u64] == (j & 0xFFu64).to_u8()
+                j += 1u64
+            }
+        }
+        mi += 1u64
+    }
+}
+
+test "writer_precompressed_tiles_passthrough" {
+    let plain: Vec<u8> = std.bytes.of_str("precompressed vector tile data 1234567890")
+    let pre_gz: Vec<u8> = gzip_compress(plain.view_of())
+
+    let cfg: PmtilesWriterConfig = PmtilesWriterConfig.new(.Mvt)
+    cfg.internal_compression = .None
+    cfg.tile_compression = .Gzip
+    cfg.precompressed_tiles = true
+
+    let w: PmtilesWriter = PmtilesWriter.new(cfg)
+    w.add_tile(3u8, 4u32, 5u32, pre_gz.view_of())?
+    let archive_bytes: Vec<u8> = w.finish()?
+
+    let ar: PmtilesArchive = PmtilesArchive.open(archive_bytes.view_of())?
+    let raw_stored: [u8] = ar.get_tile_slice(3u8, 4u32, 5u32)? ?? fail PmtilesError.InvalidEntry
+    assert slice_eq(raw_stored, pre_gz.view_of())
+    let inflated: Vec<u8> = ar.get_tile_decompressed(3u8, 4u32, 5u32)? ?? fail PmtilesError.InvalidEntry
+    assert slice_eq(inflated.view_of(), plain.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 7. Multi-Level Leaf Depth Limit (Depth 3 OK, Depth 4 Rejected) & Cycle Guard
+// ---------------------------------------------------------------------------
+
+priv fn build_nested_leaf_archive(levels: u8, make_cycle: bool) -> Vec<u8> fails { PmtilesError } {
+    // Leaf chain of `levels` hops: root -> L1 -> ... -> L_levels -> tile(id=42, "OK")
+    let tile_payload: [u8; 2] = [0x4Fu8, 0x4Bu8]
+    let leaf_blob: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    // Build deepest leaf first (points to tile_id=42 at offset 0, len 2)
+    let deep_entries: [DirEntry; 1] = [
+        DirEntry { tile_id: 42u64, offset: 0u64, length: 2u32, run_length: 1u32 },
+    ]
+    let deepest_dir: Vec<u8> = serialize_directory(deep_entries)?
+    let prev_off: u64 = 0u64
+    let prev_len: u32 = deepest_dir.len().to_u32()
+    leaf_blob.push_bytes(deepest_dir.view_of())
+
+    // Intermediate leaf directories pointing to previous leaf
+    let step: u8 = 1u8
+    while step < levels {
+        let target_off: u64 = if make_cycle { leaf_blob.len() } else { prev_off }
+        let target_len: u32 = if make_cycle { 5u32 } else { prev_len }
+        let ptr_entries: [DirEntry; 1] = [
+            DirEntry { tile_id: 0u64, offset: target_off, length: target_len, run_length: 0u32 },
+        ]
+        let dir_bytes: Vec<u8> = serialize_directory(ptr_entries)?
+        prev_off = leaf_blob.len()
+        prev_len = dir_bytes.len().to_u32()
+        leaf_blob.push_bytes(dir_bytes.view_of())
+        step += 1u8
+    }
+
+    // Root directory points to outermost leaf
+    let root_entries: [DirEntry; 1] = [
+        DirEntry { tile_id: 0u64, offset: prev_off, length: prev_len, run_length: 0u32 },
+    ]
+    let root_bytes: Vec<u8> = serialize_directory(root_entries)?
+    let meta_bytes: [u8; 2] = [0x7Bu8, 0x7Du8]
+
+    let root_off: u64 = HEADER_SIZE
+    let meta_off: u64 = root_off + root_bytes.len()
+    let leaf_off: u64 = meta_off + 2u64
+    let data_off: u64 = leaf_off + leaf_blob.len()
+
+    let hdr: Header = Header.default_v3(.Mvt, .None, .None)
+    hdr.root_dir_offset = root_off
+    hdr.root_dir_bytes = root_bytes.len()
+    hdr.json_metadata_offset = meta_off
+    hdr.json_metadata_bytes = 2u64
+    hdr.leaf_dirs_offset = leaf_off
+    hdr.leaf_dirs_bytes = leaf_blob.len()
+    hdr.tile_data_offset = data_off
+    hdr.tile_data_bytes = 2u64
+    hdr.n_addressed_tiles = 1u64
+    hdr.n_tile_entries = 1u64
+    hdr.n_tile_contents = 1u64
+    hdr.max_zoom = 3u8
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes(hdr.to_bytes()?)
+    out.push_bytes(root_bytes.view_of())
+    out.push_bytes(meta_bytes)
+    out.push_bytes(leaf_blob.view_of())
+    out.push_bytes(tile_payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "multi_level_leaf_depth_limit_and_cycle_guard" {
+    // Depth 3 (root -> L1 -> L2 -> L3 -> tile) MUST succeed on both readers
+    let depth3: Vec<u8> = build_nested_leaf_archive(3u8, false)?
+    let ar3: PmtilesArchive = PmtilesArchive.open(depth3.view_of())?
+    let t3: [u8] = ar3.get_tile_slice_by_id(42u64)? ?? fail PmtilesError.InvalidEntry
+    assert t3.len() == 2u64 && t3[0u64] == 0x4Fu8 && t3[1u64] == 0x4Bu8
+
+    let v3: PmtilesZeroAllocView = PmtilesZeroAllocView.parse(depth3.view_of())?
+    let vt3: [u8] = v3.get_tile_by_id(42u64)? ?? fail PmtilesError.InvalidEntry
+    assert slice_eq(t3, vt3)
+
+    // Depth 4 MUST fail with LeafDepthExceeded { depth: 4 }
+    let depth4: Vec<u8> = build_nested_leaf_archive(4u8, false)?
+    let ar4: PmtilesArchive = PmtilesArchive.open(depth4.view_of())?
+    assert (try ar4.get_tile_slice_by_id(42u64)) is .Err(PmtilesError.LeafDepthExceeded { depth: 4u8 })
+
+    let v4: PmtilesZeroAllocView = PmtilesZeroAllocView.parse(depth4.view_of())?
+    assert (try v4.get_tile_by_id(42u64)) is .Err(PmtilesError.LeafDepthExceeded { depth: 4u8 })
+
+    // Self-loop leaf cycle MUST fail with LeafCycle on both find_entry and iter_all_tiles
+    let cyclic: Vec<u8> = build_nested_leaf_archive(2u8, true)?
+    let arc: PmtilesArchive = PmtilesArchive.open(cyclic.view_of())?
+    assert (try arc.get_tile_slice_by_id(42u64)) is .Err(PmtilesError.LeafCycle { .. })
+    assert (try arc.collect_all_tiles()) is .Err(PmtilesError.LeafCycle { .. })
+
+    let vc: PmtilesZeroAllocView = PmtilesZeroAllocView.parse(cyclic.view_of())?
+    assert (try vc.get_tile_by_id(42u64)) is .Err(PmtilesError.LeafCycle { .. })
+}
+
+test "empty_archive_writer_and_reader_roundtrip" {
+    let cfg: PmtilesWriterConfig = PmtilesWriterConfig.new(.Unknown)
+    cfg.internal_compression = .None
+    cfg.tile_compression = .None
+    let w: PmtilesWriter = PmtilesWriter.new(cfg)
+    let raw: Vec<u8> = w.finish()?
+
+    let ar: PmtilesArchive = PmtilesArchive.open(raw.view_of())?
+    assert ar.header.n_addressed_tiles == 0u64
+    assert ar.root_dir.is_empty()
+    assert ar.get_tile_slice(0u8, 0u32, 0u32)?.is_none()
+    assert ar.collect_all_tiles()?.is_empty()
+    assert ar.get_metadata_json()? == "{}"
+
+    let view: PmtilesZeroAllocView = PmtilesZeroAllocView.parse(raw.view_of())?
+    assert view.get_tile(0u8, 0u32, 0u32)?.is_none()
+}
+
+priv fn put_u64_le_vec(mut v: Vec<u8>, off: u64, val: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        v[off + i] = ((val >> (i * 8u64)) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+}
+
+test "header_out_of_bounds_sections_rejected" {
+    let cfg: PmtilesWriterConfig = PmtilesWriterConfig.new(.Mvt)
+    cfg.internal_compression = .None
+    cfg.tile_compression = .None
+    let w: PmtilesWriter = PmtilesWriter.new(cfg)
+    w.add_tile(0u8, 0u32, 0u32, [1u8, 2u8, 3u8])?
+    let base: Vec<u8> = w.finish()?
+
+    // Corrupt root_dir_bytes past EOF
+    let m1: Vec<u8> = base.clone()
+    put_u64_le_vec(mut m1, 16u64, 99_999u64)
+    assert (try PmtilesArchive.open(m1.view_of())) is .Err(PmtilesError.OutOfBounds { .. })
+
+    // Corrupt json_metadata_bytes past EOF
+    let m2: Vec<u8> = base.clone()
+    put_u64_le_vec(mut m2, 32u64, 99_999u64)
+    assert (try PmtilesArchive.open(m2.view_of())) is .Err(PmtilesError.OutOfBounds { .. })
+
+    // Corrupt leaf_dirs_bytes past EOF
+    let m3: Vec<u8> = base.clone()
+    put_u64_le_vec(mut m3, 48u64, 99_999u64)
+    assert (try PmtilesArchive.open(m3.view_of())) is .Err(PmtilesError.OutOfBounds { .. })
+
+    // Corrupt tile_data_bytes past EOF
+    let m4: Vec<u8> = base.clone()
+    put_u64_le_vec(mut m4, 64u64, 99_999u64)
+    assert (try PmtilesArchive.open(m4.view_of())) is .Err(PmtilesError.OutOfBounds { .. })
+}
+
+test "directory_binary_search_large_512_entries_parity" {
+    let entries: Vec<DirEntry> = Vec.with_capacity<DirEntry>(512u64)
+    let cur_id: u64 = 100u64
+    let cur_off: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 512u64 {
+        let rl: u32 = ((i % 4u64) + 1u64).to_u32()
+        let len: u32 = (32u64 + (i % 64u64)).to_u32()
+        entries.push(DirEntry {
+            tile_id: cur_id,
+            offset: cur_off,
+            length: len,
+            run_length: rl,
+        })
+        cur_id += rl.to_u64() + 2u64
+        cur_off += len.to_u64()
+        i += 1u64
+    }
+
+    let wire: Vec<u8> = serialize_directory(entries.view_of())?
+    let dir: Directory = Directory.decode(wire.view_of())?
+    assert dir.len() == 512u64
+
+    // Check first, middle, last, run-interiors, and surrounding gaps
+    assert dir.find_tile(99u64) == .None
+    assert dir.find_tile(cur_id + 5u64) == .None
+    let k: u64 = 0u64
+    while k < 512u64 {
+        let e: DirEntry = entries[k]
+        assert dir.find_tile(e.tile_id) == .Some(e)
+        assert dir.find_tile(e.tile_id + (e.run_length - 1u32).to_u64()) == .Some(e)
+        assert dir.find_tile(e.tile_id + e.run_length.to_u64()) == .None
+        assert e.contains_tile(e.tile_id)
+        assert !e.contains_tile(e.tile_id + e.run_length.to_u64())
+        if k % 32u64 == 0u64 {
+            assert find_tile_in_raw_dir(wire.view_of(), e.tile_id)? == .Some(e)
+        }
+        k += 1u64
+    }
+}
+
+test "archive_zstd_internal_and_tile_roundtrip" {
+    let cfg: PmtilesWriterConfig = PmtilesWriterConfig.new(.Mvt)
+    cfg.internal_compression = .Zstd
+    cfg.tile_compression = .Zstd
+    cfg.metadata_json = "{\"codec\":\"zstd\",\"tiles\":3}"
+
+    let w: PmtilesWriter = PmtilesWriter.new(cfg)
+    let p0: Vec<u8> = std.bytes.of_str("zstd tile zero vector geometry payload repeated repeated")
+    let p1: Vec<u8> = std.bytes.of_str("zstd tile one vector geometry payload unique")
+    w.add_tile(0u8, 0u32, 0u32, p0.view_of())?
+    w.add_tile(1u8, 0u32, 0u32, p1.view_of())?
+    w.add_tile(1u8, 0u32, 1u32, p1.view_of())?
+
+    let raw: Vec<u8> = w.finish()?
+    let ar: PmtilesArchive = PmtilesArchive.open(raw.view_of())?
+    assert ar.header.internal_compression == .Zstd
+    assert ar.header.tile_compression == .Zstd
+    assert ar.header.n_addressed_tiles == 3u64
+    assert ar.header.n_tile_entries == 2u64
+    assert ar.header.n_tile_contents == 2u64
+    assert ar.get_metadata_json()? == "{\"codec\":\"zstd\",\"tiles\":3}"
+
+    let g0: Vec<u8> = ar.get_tile_decompressed(0u8, 0u32, 0u32)? ?? fail PmtilesError.InvalidEntry
+    let g1: Vec<u8> = ar.get_tile_decompressed(1u8, 0u32, 1u32)? ?? fail PmtilesError.InvalidEntry
+    assert slice_eq(g0.view_of(), p0.view_of())
+    assert slice_eq(g1.view_of(), p1.view_of())
+}
+
+test "archive_metadata_and_unsupported_compression_errors" {
+    // Unsupported Brotli / Unknown in compress_payload and decompress_payload
+    assert (try decompress_payload(.Brotli, [1u8, 2u8], 1024u64))
+        is .Err(PmtilesError.UnsupportedCompression { compression: .Brotli })
+    assert (try compress_payload(.Unknown, [1u8]))
+        is .Err(PmtilesError.UnsupportedCompression { compression: .Unknown })
+
+    // Build an archive with invalid UTF-8 bytes in metadata section
+    let cfg: PmtilesWriterConfig = PmtilesWriterConfig.new(.Mvt)
+    cfg.internal_compression = .None
+    cfg.tile_compression = .None
+    cfg.metadata_json = "abcd"
+    let w: PmtilesWriter = PmtilesWriter.new(cfg)
+    w.add_tile(0u8, 0u32, 0u32, [9u8])?
+    let raw: Vec<u8> = w.finish()?
+
+    let hdr: Header = Header.parse(raw.view_of())?
+    let bad_utf8: Vec<u8> = raw.clone()
+    bad_utf8[hdr.json_metadata_offset] = 0xFFu8
+    bad_utf8[hdr.json_metadata_offset + 1u64] = 0xFEu8
+    let ar: PmtilesArchive = PmtilesArchive.open(bad_utf8.view_of())?
+    assert (try ar.get_metadata_json()) is .Err(PmtilesError.InvalidUtf8)
+
+    // Zero-length metadata section must fail InvalidMetadata
+    let zero_meta: Vec<u8> = raw.clone()
+    put_u64_le_vec(mut zero_meta, 32u64, 0u64)
+    let ar2: PmtilesArchive = PmtilesArchive.open(zero_meta.view_of())?
+    assert (try ar2.get_metadata_json()) is .Err(PmtilesError.InvalidMetadata)
+}
+
+test "tile_coord_and_dir_iter_helpers" {
+    let c: TileCoord = TileCoord.new(10u8, 512u32, 256u32)?
+    let tid: u64 = c.to_tile_id()?
+    assert tile_id_to_zxy(tid)? == c
+
+    let c30: TileCoord = TileCoord.new_u64(30u8, 123_456u32, 654_321u32)?
+    let tid30: u64 = zxy_to_tile_id_u64(c30.z, c30.x, c30.y)?
+    assert tile_id_to_zxy_u64(tid30)? == c30
+
+    let ents: [DirEntry; 2] = [
+        DirEntry { tile_id: 1u64, offset: 0u64, length: 4u32, run_length: 1u32 },
+        DirEntry { tile_id: 2u64, offset: 4u64, length: 4u32, run_length: 1u32 },
+    ]
+    let wire: Vec<u8> = serialize_directory(ents)?
+    let it: DirEntryIter = DirEntryIter.new(wire.view_of())?
+    assert it.remaining() == 2u64
+    let _ = it.next()?
+    assert it.remaining() == 1u64
+    let _ = it.next()?
+    assert it.remaining() == 0u64
+    assert it.next()?.is_none()
+}
+
+test "writer_invalid_config_and_manual_zoom_range" {
+    // max_root_dir_bytes == 0 rejected
+    let cfg0: PmtilesWriterConfig = PmtilesWriterConfig.new(.Mvt)
+    cfg0.max_root_dir_bytes = 0u64
+    let w0: PmtilesWriter = PmtilesWriter.new(cfg0)
+    assert (try w0.finish()) is .Err(PmtilesError.InvalidWriterInput)
+
+    // Empty metadata_json rejected
+    let cfg1: PmtilesWriterConfig = PmtilesWriterConfig.new(.Mvt)
+    cfg1.metadata_json = ""
+    let w1: PmtilesWriter = PmtilesWriter.new(cfg1)
+    assert (try w1.finish()) is .Err(PmtilesError.InvalidMetadata)
+
+    // Explicit non-auto zoom range preserved
+    let cfg2: PmtilesWriterConfig = PmtilesWriterConfig.new(.Png)
+    cfg2.internal_compression = .None
+    cfg2.auto_zoom_range = false
+    cfg2.min_zoom = 2u8
+    cfg2.max_zoom = 12u8
+    let w2: PmtilesWriter = PmtilesWriter.new(cfg2)
+    w2.add_tile(5u8, 1u32, 2u32, [0x89u8, 0x50u8, 0x4Eu8, 0x47u8])?
+    let raw2: Vec<u8> = w2.finish()?
+    let ar2: PmtilesArchive = PmtilesArchive.open(raw2.view_of())?
+    assert ar2.header.min_zoom == 2u8 && ar2.header.max_zoom == 12u8
+    assert ar2.header.tile_type == .Png
+}

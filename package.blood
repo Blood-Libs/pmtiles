@@ -1,0 +1,16 @@
+/// Pure Blood Protomaps PMTiles v3 binary map tile archive codec:
+/// exact 64-bit Hilbert curve TileId bijection (`z = 0..=26`, plus `u64` extended `0..=31`),
+/// 127-byte canonical header parser & zero-alloc serializer, LEB128 varint columnar
+/// directory codec with O(log N) binary search and zero-alloc streaming/lookup
+/// (`DirEntryIter`, `find_tile_in_raw_dir`, `decode_directory_into`), pure Blood
+/// RFC 1952 GZIP / RFC 1951 DEFLATE / Zstd compression with anti-zip-bomb limits,
+/// in-memory `PmtilesArchive` & zero-alloc `PmtilesZeroAllocView` multi-level root->leaf
+/// readers, and canonical clustered deduplicating `PmtilesWriter`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "pmtiles"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

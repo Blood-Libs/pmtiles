@@ -1,0 +1,252 @@
+/// Zero-allocation error taxonomy (`PmtilesError`), PMTiles v3 protocol constants,
+/// `Compression` & `TileType` enums, checked unsigned arithmetic, and slice helpers.
+///
+/// Every error variant is `@derive(Copy, Eq, Show)` so `@budget(max_heap_allocs: 0)`
+/// readers and Hilbert codecs stay completely heap-free on both success and error paths.
+namespace pmtiles
+
+/// Fixed byte length of a PMTiles v3 archive header (`127` bytes).
+pub const HEADER_SIZE: u64 = 127u64
+
+/// Maximum bytes read in the initial header + root directory fetch (`16 KiB`).
+pub const MAX_INITIAL_BYTES: u64 = 16_384u64
+
+/// Maximum canonical root directory size (`16,384 - 127 = 16,257` bytes).
+pub const MAX_ROOT_DIR_BYTES: u64 = 16_257u64
+
+/// Supported PMTiles specification version (`3`).
+pub const SPEC_VERSION: u8 = 3u8
+
+/// Maximum leaf directory nesting depth permitted during tile lookup (`root -> leaf1 -> leaf2 -> leaf3`).
+pub const MAX_LEAF_DEPTH: u8 = 3u8
+
+/// Default anti-zip-bomb ceiling for decompressed directories, metadata, and tiles (`64 MiB`).
+pub const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 67_108_864u64
+
+/// Minimum valid longitude in E7 fixed-point degrees (`-180.0 * 1e7`).
+pub const MIN_LON_E7: i32 = -1_800_000_000i32
+
+/// Maximum valid longitude in E7 fixed-point degrees (`+180.0 * 1e7`).
+pub const MAX_LON_E7: i32 = 1_800_000_000i32
+
+/// Minimum valid latitude in E7 fixed-point degrees (`-90.0 * 1e7`).
+pub const MIN_LAT_E7: i32 = -900_000_000i32
+
+/// Maximum valid latitude in E7 fixed-point degrees (`+90.0 * 1e7`).
+pub const MAX_LAT_E7: i32 = 900_000_000i32
+
+/// PMTiles v3 compression algorithm identifier (used for internal directories/metadata and tiles).
+@derive(Copy, Eq, Show)
+pub enum Compression {
+    Unknown
+    None
+    Gzip
+    Brotli
+    Zstd
+}
+
+/// Decode a raw PMTiles v3 compression code (`0..=4`).
+@inline(always)
+pub fn Compression.from_u8(raw: u8) -> Compression fails { PmtilesError } {
+    if raw == 0u8 {
+        .Unknown
+    } else if raw == 1u8 {
+        .None
+    } else if raw == 2u8 {
+        .Gzip
+    } else if raw == 3u8 {
+        .Brotli
+    } else if raw == 4u8 {
+        .Zstd
+    } else {
+        fail .InvalidCompression { raw: raw }
+    }
+}
+
+/// Encode a `Compression` variant to its PMTiles v3 wire byte (`0..=4`).
+@inline(always)
+pub fn Compression.to_u8(c: Compression) -> u8 {
+    match c {
+        .Unknown => 0u8,
+        .None => 1u8,
+        .Gzip => 2u8,
+        .Brotli => 3u8,
+        .Zstd => 4u8,
+    }
+}
+
+/// HTTP `Content-Encoding` header token for this compression mode, if applicable.
+@inline(always)
+pub fn Compression.content_encoding(c: Compression) -> Option<str> {
+    match c {
+        .Gzip => .Some("gzip"),
+        .Brotli => .Some("br"),
+        .Zstd => .Some("zstd"),
+        .Unknown | .None => .None,
+    }
+}
+
+/// PMTiles v3 tile payload type identifier (`0..=6`).
+@derive(Copy, Eq, Show)
+pub enum TileType {
+    Unknown
+    Mvt
+    Png
+    Jpeg
+    Webp
+    Avif
+    Mlt
+}
+
+/// Decode a raw PMTiles v3 tile type code (`0..=6`).
+@inline(always)
+pub fn TileType.from_u8(raw: u8) -> TileType fails { PmtilesError } {
+    if raw == 0u8 {
+        .Unknown
+    } else if raw == 1u8 {
+        .Mvt
+    } else if raw == 2u8 {
+        .Png
+    } else if raw == 3u8 {
+        .Jpeg
+    } else if raw == 4u8 {
+        .Webp
+    } else if raw == 5u8 {
+        .Avif
+    } else if raw == 6u8 {
+        .Mlt
+    } else {
+        fail .InvalidTileType { raw: raw }
+    }
+}
+
+/// Encode a `TileType` variant to its PMTiles v3 wire byte (`0..=6`).
+@inline(always)
+pub fn TileType.to_u8(t: TileType) -> u8 {
+    match t {
+        .Unknown => 0u8,
+        .Mvt => 1u8,
+        .Png => 2u8,
+        .Jpeg => 3u8,
+        .Webp => 4u8,
+        .Avif => 5u8,
+        .Mlt => 6u8,
+    }
+}
+
+/// MIME `Content-Type` string for this tile payload type.
+@inline(always)
+pub fn TileType.content_type(t: TileType) -> str {
+    match t {
+        .Mvt => "application/vnd.mapbox-vector-tile",
+        .Png => "image/png",
+        .Jpeg => "image/jpeg",
+        .Webp => "image/webp",
+        .Avif => "image/avif",
+        .Mlt => "application/vnd.maplibre-vector-tile",
+        .Unknown => "application/octet-stream",
+    }
+}
+
+/// All recoverable parsing, validation, Hilbert coordinate, decompression, lookup, and
+/// archive writing errors produced by `pmtiles`.
+@derive(Copy, Eq, Show)
+pub enum PmtilesError {
+    /// Input buffer ended before the required byte count was available.
+    Truncated { pub needed: u64, pub available: u64 }
+    /// Input did not begin with the 7-byte `"PMTiles"` signature.
+    InvalidMagic
+    /// Archive declared an unsupported PMTiles specification version (expected `3`).
+    UnsupportedVersion { pub version: u8 }
+    /// Header field values, bounds, or section layout violated the PMTiles v3 spec.
+    InvalidHeader
+    /// Raw compression byte was outside `0..=4`.
+    InvalidCompression { pub raw: u8 }
+    /// Compression algorithm is valid in the spec but unsupported by this pure codec/view.
+    UnsupportedCompression { pub compression: Compression }
+    /// Raw tile type byte was outside `0..=6`.
+    InvalidTileType { pub raw: u8 }
+    /// Tile coordinate `(z, x, y)` exceeded zoom bounds or `2^z` range.
+    InvalidCoordinate { pub z: u8, pub x: u32, pub y: u32 }
+    /// Hilbert `tile_id` exceeded `MAX_TILE_ID` (or `MAX_TILE_ID_U64`).
+    InvalidTileId { pub tile_id: u64 }
+    /// LEB128 varint exceeded 10 bytes or overflowed `u64`.
+    VarintOverflow
+    /// Directory buffer was structurally invalid or declared impossible entry count.
+    InvalidDirectory
+    /// Directory entry had zero length, invalid offset `0` at index 0, or overflowed bounds.
+    InvalidEntry
+    /// Leaf directory traversal exceeded `MAX_LEAF_DEPTH`.
+    LeafDepthExceeded { pub depth: u8 }
+    /// Leaf directory traversal encountered a repeated leaf offset (cycle).
+    LeafCycle { pub offset: u64 }
+    /// Section or entry byte range extended past the enclosing section or archive buffer.
+    OutOfBounds { pub offset: u64, pub length: u64, pub archive_len: u64 }
+    /// Checked arithmetic overflowed `u64` or `u32`.
+    IntegerOverflow
+    /// Compressed GZIP/Zstd payload was corrupt, truncated, or failed CRC-32/ISIZE verification.
+    InvalidCompressedData
+    /// Decompressed output would exceed the configured anti-zip-bomb limit.
+    DecompressionLimitExceeded { pub limit: u64 }
+    /// Archive metadata section was empty or malformed.
+    InvalidMetadata
+    /// Metadata bytes were not valid UTF-8.
+    InvalidUtf8
+    /// Caller-provided zero-alloc output buffer was too small.
+    BufferTooSmall { pub needed: u64, pub available: u64 }
+    /// `PmtilesWriter` received the same `tile_id` more than once.
+    DuplicateTileId { pub tile_id: u64 }
+    /// Directory serialization received entries not sorted in ascending `tile_id` order.
+    UnsortedEntries
+    /// `PmtilesWriter` configuration or input was invalid.
+    InvalidWriterInput
+}
+
+// ---------------------------------------------------------------------------
+// Checked Arithmetic & Slice Utilities
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { PmtilesError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+@inline(always)
+pub fn checked_u64_to_u32(v: u64) -> u32 fails { PmtilesError } {
+    if v > 4_294_967_295u64 {
+        fail .IntegerOverflow
+    }
+    v.to_u32()
+}
+
+/// Zero-allocation byte slice equality.
+@inline(always)
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Copy byte slice `src` into a freshly allocated `Vec<u8>`.
+pub fn slice_to_vec(src: [u8]) -> Vec<u8> {
+    let n: u64 = src.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
