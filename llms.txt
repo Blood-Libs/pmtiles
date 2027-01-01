@@ -1,0 +1,28 @@
+# pmtiles (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc Protomaps PMTiles v3 cloud-native map tile archive codec: Hilbert curve (z=0..26), 127B header, root/leaf varint directories, Gzip/Zstd & PmtilesWriter
+
+- Version: v0.1.0
+- Package name: pmtiles
+- Install: `blood pkg add github:Blood-Libs/pmtiles@v0.1.0`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Geospatial & Geometry
+- Repository: https://github.com/Blood-Libs/pmtiles
+- Docs: https://blood-libs.github.io/pmtiles/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.765 ms vs Rust 0.815 ms (1.07x Rust/Blood)
+- WASM32: Blood 0.815 ms vs Rust 0.835 ms
+- Native ELF: Blood 151.4 KiB vs Rust 310.7 KiB (-51%)
+- Peak RSS: Blood 1964 KiB vs Rust 2276 KiB (-14%)
+
+## Modules (7 source files, 3933 LOC, 29 pub fn)
+- `compress.blood` (77 LOC, 7 pub fn, 0 pub types)
+- `directory.blood` (667 LOC, 10 pub fn, 3 pub types)
+- `error.blood` (252 LOC, 4 pub fn, 13 pub types)
+- `header.blood` (355 LOC, 1 pub fn, 2 pub types)
+- `hilbert.blood` (289 LOC, 7 pub fn, 6 pub types)
+- `reader.blood` (515 LOC, 0 pub fn, 3 pub types)
+- `writer.blood` (397 LOC, 0 pub fn, 2 pub types)
